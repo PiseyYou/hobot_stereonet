@@ -7,7 +7,8 @@ int main(int argc, char **argv) {
   rclcpp::init(argc, argv);
   auto node = std::make_shared<stereonet::StereoNetNode>();
   RCLCPP_INFO(node->get_logger(), "This is example of D-Robotics stereonet");
-
+  // RCLCPP_WARN(node->get_logger(), "Debug: " << "File: " << __FILE__  << " | Function: " << __FUNCTION__<< " | Line: " << __LINE__ );
+  std::cout << "Debug: " << "File: " << __FILE__  << " | Function: " << __FUNCTION__<< " | Line: " << __LINE__ << std::endl;
   bool use_usb_camera;
   node->declare_parameter("use_usb_camera", false);
   node->get_parameter("use_usb_camera", use_usb_camera);

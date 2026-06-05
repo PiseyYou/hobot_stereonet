@@ -3,13 +3,13 @@ cmake_minimum_required(VERSION 3.5)
 #SET(CMAKE_C_COMPILER /opt/gcc-linaro-6.5.0-2018.12-x86_64_aarch64-linux-gnu/bin/aarch64-linux-gnu-gcc)
 #SET(CMAKE_CXX_COMPILER /opt/gcc-linaro-6.5.0-2018.12-x86_64_aarch64-linux-gnu/bin/aarch64-linux-gnu-g++)
 
-project(hobot_stereonet) # Project name
+project(hobot_stereonet_new) # Project name
 
 set(CMAKE_CXX_FLAGS "${CMAKE_CXX_FLAGS} -O3 -fsee -fomit-frame-pointer -fno-signed-zeros -fno-math-errno -funroll-loops")
 set(CMAKE_BUILD_TYPE "Release")
 
 include_directories(
-        ${PROJECT_SOURCE_DIR}/include/
+        include/
 )
 
 find_package(OpenCV)
@@ -24,8 +24,8 @@ set(SYS_ROOT ${CMAKE_SYSROOT})
 message("PREFIX_PATH is " ${PREFIX_PATH})
 message("SYS_ROOT is " ${SYS_ROOT})
 
-set(PCL_INCLUDE_DIRS ${SYS_ROOT}/usr/include/pcl-1.12/
-                     ${SYS_ROOT}/usr/include/eigen3/  
+set(PCL_INCLUDE_DIRS /usr/include/pcl-1.12/
+                     /usr/include/eigen3/  
                      /opt/ros/humble/include/
                      /opt/ros/humble/include/pcl_conversions/
                      /opt/ros/humble/include/message_filters/
@@ -57,15 +57,24 @@ include_directories(
         ${rclcpp_INCLUDE_DIRS}
         ${cv_bridge_INCLUDE_DIRS}/cv_bridge/
         ${PCL_INCLUDE_DIRS}
+        /usr/include
+        # /horizon_x5/1016/hbre/include
+        /horizon_x5/1014/hbre/include
 )
 
 include_directories(${SYS_ROOT}/usr/include)
 
 link_directories(
-  ${SYS_ROOT}/usr/lib/hbbpu/
-  ${SYS_ROOT}/usr/lib/
-  ${SYS_ROOT}/usr/hobot/lib/
-  ${SYS_ROOT}/usr/lib/aarch64-linux-gnu/
+#   /usr/lib/hbbpu/
+  /usr/lib/
+  /usr/hobot/lib/
+  /usr/lib/aarch64-linux-gnu/
+  /horizon_x5/1014/hbre/lib
+  /horizon_x5/1014/hbre/hobot/lib
+  /horizon_x5/1016/hbre/lib
+  /horizon_x5/1016/hbre/hobot/lib
+  /usr/lib/hbmedia
+  /opt/ros/humble/lib
 )
 
 set(DNN_LIBS "")
@@ -88,10 +97,10 @@ endif()
 
 add_executable(
         stereonet_model_node
-        ${PROJECT_SOURCE_DIR}/src/stereonet_component.cpp
-        ${PROJECT_SOURCE_DIR}/src/stereonet_process.cpp
-        ${PROJECT_SOURCE_DIR}/src/image_conversion.cpp
-        ${PROJECT_SOURCE_DIR}/src/node.cpp
+        src/stereonet_component.cpp
+        src/stereonet_process.cpp
+        src/image_conversion.cpp
+        src/node.cpp
 )
 
 target_link_libraries(stereonet_model_node
@@ -114,9 +123,9 @@ ament_target_dependencies(stereonet_model_node
         message_filters)
 
 add_library(stereonet_model SHARED
-        ${PROJECT_SOURCE_DIR}/src/stereonet_component.cpp
-        ${PROJECT_SOURCE_DIR}/src/stereonet_process.cpp
-        ${PROJECT_SOURCE_DIR}/src/image_conversion.cpp
+        src/stereonet_component.cpp
+        src/stereonet_process.cpp
+        src/image_conversion.cpp
         )
 
 ament_target_dependencies(stereonet_model
@@ -145,10 +154,11 @@ rclcpp_components_register_node(stereonet_model
 
 add_executable(
         stereonet_model_sub_node
-        ${PROJECT_SOURCE_DIR}/src/stereonet_intra_sub.cpp
-        ${PROJECT_SOURCE_DIR}/src/stereonet_sub_node.cpp
+        src/stereonet_intra_sub.cpp
+        src/stereonet_sub_node.cpp
 )
-ament_target_dependencies(stereonet_model_sub_node
+ament_target_dependencies(
+        stereonet_model_sub_node
         rclcpp
         rclcpp_components
         std_msgs
@@ -164,7 +174,7 @@ target_link_libraries(stereonet_model_sub_node
 
 add_library(
         stereonet_model_intra_sub SHARED
-        ${PROJECT_SOURCE_DIR}/src/stereonet_intra_sub.cpp
+        src/stereonet_intra_sub.cpp
 )
 ament_target_dependencies(stereonet_model_intra_sub
         rclcpp
@@ -187,7 +197,7 @@ rclcpp_components_register_node(stereonet_model_intra_sub
 
 add_executable(
         data_collection
-        ${PROJECT_SOURCE_DIR}/src/data_collection.cpp
+        src/data_collection.cpp
 )
 
 ament_target_dependencies(data_collection
@@ -214,7 +224,7 @@ install(
 )
 
 install(DIRECTORY
-        ${PROJECT_SOURCE_DIR}/config/
+        config/
         DESTINATION share/${PROJECT_NAME}/config/
         )
 
@@ -224,7 +234,7 @@ install(DIRECTORY
         )
 
 install(DIRECTORY
-        ${PROJECT_SOURCE_DIR}/data/
+        data/
         DESTINATION share/${PROJECT_NAME}/data/
         )
 

@@ -2,3 +2,5 @@ cmake-build-debug
 cmake-build-release
 tools/build
 platform_private
+.worktrees
+.worktrees/

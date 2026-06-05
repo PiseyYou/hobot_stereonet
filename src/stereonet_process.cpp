@@ -6,9 +6,10 @@
 #include <fstream>
 #include <cassert>
 #include <vector>
-
+#include <iostream>
 #include "stereonet_process.h"
 #include "image_conversion.h"
+
 
 static std::string tensor_type_to_str(int32_t tensor_type)
 {
@@ -61,6 +62,125 @@ static std::string tensor_type_to_str(int32_t tensor_type)
     }
 }
 
+void Dequantize_compare(float *output,
+                              int32_t *input,
+                              float *input_scale,
+                              int32_t *input_shape) {
+  int32_t channel = input_shape[1];
+  int32_t height  = input_shape[2];
+  int32_t width   = input_shape[3];
+
+  for (int32_t c = 0; c < channel; ++c) {
+    float scale = input_scale[c];
+    for (int32_t h = 0; h < height; ++h) {
+      for (int32_t w = 0; w < width; ++w) {
+        int32_t index = h * width + w;
+        output[index] = input[index] * scale;
+      }
+    }
+    input  += height * width;
+    output += height * width;
+  }
+}
+
+int32_t nearest_interpolate_compare(float *output_data,
+                                   float *input_data,
+                                   int16_t *weight,
+                                   float *weight_scale,
+                                   int32_t stride,
+                                   int32_t channels,
+                                   int32_t output_height,
+                                   int32_t output_width,
+                                   int32_t input_height,
+                                   int32_t input_width,
+                                   float scale_h,
+                                   float scale_w) {
+  float32x4_t weight_scale_val = vmulq_n_f32(vld1q_f32(weight_scale), stride);
+  for (int32_t c{0}; c < channels; ++c) {
+    for (int32_t y{0}; y < output_height; ++y) {
+      int32_t idx_y = y / scale_h;
+      int32_t output_offset = output_width * y;
+
+      for (int32_t x{0}; x < output_width; x += 4) {
+        int32_t idx_x = x / scale_w;
+        int16x4_t weight_val = vld1_s16(&weight[y * output_width + x]);
+        float32x4_t weight_val_vector = vcvtq_f32_s32(vmovl_s16(weight_val));
+        float32x4_t weight_data =
+            vmulq_f32(weight_val_vector, weight_scale_val);
+        float32x4_t x_11 = vdupq_n_f32(input_data[idx_y * input_width + idx_x]);
+        float32x4_t result = vmulq_f32(x_11, weight_data);
+        float32x4_t current_output = vld1q_f32(&output_data[output_offset + x]);
+        current_output = vaddq_f32(current_output, result);
+        vst1q_f32(&output_data[output_offset + x], current_output);
+      }
+    }
+    input_data += input_height * input_width;
+    weight += output_height * output_width;
+  }
+  return 0;
+}
+
+int postprocess_v1_compare(std::vector<hbDNNTensor> &tensors, std::vector<float> &points, int max_disp) {
+  std::cout << "Debug: " << "File: " << __FILE__  << " | Function: " << __FUNCTION__<< " | Line: " << __LINE__ << std::endl;
+  int low_max_stride_ = 2;
+  for (int32_t i = 0; i < 2; i++) {
+    hbSysFlushMem(&(TENSOR_SYSMEM(tensors[i], 0)), HB_SYS_MEM_CACHE_INVALIDATE);
+  }
+  // get tensor info
+  int32_t *cost_data =
+      reinterpret_cast<int32_t *>(TENSOR_SYSMEM(tensors[0], 0).virAddr);
+  int32_t *cost_valid_shape = tensors[0].properties.validShape.dimensionSize;
+  int32_t cost_aligned_shape[4];
+  cost_aligned_shape[0] = cost_valid_shape[0];
+  cost_aligned_shape[1] = cost_valid_shape[1];
+  cost_aligned_shape[2] = ALIGN_32(cost_valid_shape[2]);
+  cost_aligned_shape[3] = ALIGN_32(cost_valid_shape[3]);
+  float *cost_scale = tensors[0].properties.scale.scaleData;
+  int32_t unflod_c = cost_valid_shape[1];
+  int32_t unflod_h = cost_valid_shape[2];
+  int32_t unflod_w = cost_valid_shape[3];
+  int16_t *spg_data = reinterpret_cast<int16_t *>(TENSOR_SYSMEM(tensors[1], 0).virAddr);
+  int32_t *spg_valid_shape = tensors[1].properties.validShape.dimensionSize;
+  float *spg_scale = tensors[1].properties.scale.scaleData;
+
+  int32_t spg_unflod_c = spg_valid_shape[1];
+  int32_t spg_unflod_h = spg_valid_shape[2];
+  int32_t spg_unflod_w = spg_valid_shape[3];
+  std::vector<float> feat(unflod_c * unflod_h * unflod_w);
+  //Dequantize(feat.data(), cost_data, cost_scale, cost_valid_shape, cost_aligned_shape);
+
+  auto start = std::chrono::high_resolution_clock::now();
+  Dequantize_compare(feat.data(), cost_data, cost_scale, cost_valid_shape);
+  auto end = std::chrono::high_resolution_clock::now();
+  std::chrono::duration<double, std::milli> duration = end - start;  
+  std::cout << "DequantizeNoNeon cost " << duration.count() << " ms" << std::endl;
+
+  low_max_stride_ = spg_unflod_h / unflod_h;
+  // interpolate
+  int32_t feat_h = unflod_h * low_max_stride_;
+  int32_t feat_w = unflod_w * low_max_stride_;
+  points.resize(feat_h * feat_w, 0.f);
+  start = std::chrono::high_resolution_clock::now();
+  nearest_interpolate_compare(points.data(),
+                      feat.data(),
+                      spg_data,
+                      spg_scale,
+                      max_disp,
+                      unflod_c,
+                      feat_h,
+                      feat_w,
+                      unflod_h,
+                      unflod_w,
+                      low_max_stride_,
+                      low_max_stride_);
+  
+  //std::cout << "Debug: " << "File: " << __FILE__  << " | Function: " << __FUNCTION__<< " | Line: " << __LINE__ << std::endl;
+  end = std::chrono::high_resolution_clock::now();
+  duration = end - start;  
+  std::cout << "nearest_interpolate cost " << duration.count() << " ms" << std::endl;
+  return 0;
+}
+
 static void Dequantize(float *output,
                        int32_t *input,
                        float *input_scale,
@@ -85,6 +205,30 @@ static void Dequantize(float *output,
     }
     input += input_aligned_shape[2] * input_aligned_shape[3];
     output += height * width;
+  }
+}
+
+void DequantizeNoNeon(float *output,
+                      int32_t *input,
+                      float *input_scale,
+                      int32_t *input_shape,
+                      int32_t *aligned_shape) {
+  int32_t channel = input_shape[1];
+  int32_t height  = input_shape[2];
+  int32_t width   = input_shape[3];
+  int32_t aligned_width = aligned_shape[3];  // 用于正确步进 input
+
+  for (int32_t c = 0; c < channel; ++c) {
+    float scale = input_scale[c];
+    for (int32_t h = 0; h < height; ++h) {
+      for (int32_t w = 0; w < width; ++w) {
+        int32_t input_index = h * aligned_width + w;
+        int32_t output_index = h * width + w;
+        output[output_index] = input[input_index] * scale;
+      }
+    }
+    input  += aligned_width * height;
+    output += width * height;
   }
 }
 
@@ -148,8 +292,14 @@ static int32_t nearest_interpolate(float *output_data,
                                    int32_t input_width,
                                    float scale_h,
                                    float scale_w) {
+  //std::cout << "Debug: " << "File: " << __FILE__  << " | Function: " << __FUNCTION__<< " | Line: " << __LINE__ << std::endl;
+  // for (int i = 0; i < 4; ++i) {
+  //   std::cout << "weight_scale[" << i << "]: " << weight_scale[i] << std::endl;
+  // } 
+  //std::cout << "Debug: " << "File: " << __FILE__  << " | Function: " << __FUNCTION__<< " | Line: " << __LINE__ << std::endl;
   float32x4_t weight_scale_val = vmulq_n_f32(vld1q_f32(weight_scale), stride);
-
+  //std::cout << "stride: " << stride << std::endl;
+  //std::cout << "Debug: " << "File: " << __FILE__  << " | Function: " << __FUNCTION__<< " | Line: " << __LINE__ << std::endl;
   for (int32_t c{0}; c < channels; ++c) {
     for (int32_t y{0}; y < output_height; ++y) {
       int32_t idx_y = y / scale_h;
@@ -161,13 +311,48 @@ static int32_t nearest_interpolate(float *output_data,
         float32x4_t weight_val_vector = vcvtq_f32_s32(vmovl_s16(weight_val));
         float32x4_t weight_data =
             vmulq_f32(weight_val_vector, weight_scale_val);
-
+        //std::cout << "Debug: " << "File: " << __FILE__  << " | Function: " << __FUNCTION__<< " | Line: " << __LINE__ << std::endl;
         float32x4_t x_11 = vdupq_n_f32(input_data[idx_y * input_width + idx_x]);
         float32x4_t result = vmulq_f32(x_11, weight_data);
-
+        //std::cout << "Debug: " << "File: " << __FILE__  << " | Function: " << __FUNCTION__<< " | Line: " << __LINE__ << std::endl;
         float32x4_t current_output = vld1q_f32(&output_data[output_offset + x]);
         current_output = vaddq_f32(current_output, result);
         vst1q_f32(&output_data[output_offset + x], current_output);
+        //std::cout << "Debug: " << "File: " << __FILE__  << " | Function: " << __FUNCTION__<< " | Line: " << __LINE__ << std::endl;
+      }
+    }
+    input_data += input_height * input_width;
+    weight += output_height * output_width;
+  }
+  //std::cout << "Debug: " << "File: " << __FILE__  << " | Function: " << __FUNCTION__<< " | Line: " << __LINE__ << std::endl;
+  return 0;
+}
+
+static int32_t nearest_interpolate_noneon(float *output_data,
+                                   float *input_data,
+                                   int16_t *weight,
+                                   float *weight_scale,
+                                   int32_t stride,
+                                   int32_t channels,
+                                   int32_t output_height,
+                                   int32_t output_width,
+                                   int32_t input_height,
+                                   int32_t input_width,
+                                   float scale_h,
+                                   float scale_w) {
+  for (int32_t c = 0; c < channels; ++c) {
+    float scale = weight_scale[c] * stride;
+    for (int32_t y = 0; y < output_height; ++y) {
+      int32_t idx_y = y / scale_h;
+      int32_t output_offset = y * output_width;
+
+      for (int32_t x = 0; x < output_width; ++x) {
+        int32_t idx_x = x / scale_w;
+        int32_t weight_idx = y * output_width + x;
+
+        float input_val = input_data[idx_y * input_width + idx_x];
+        float weight_val = static_cast<float>(weight[weight_idx]) * scale;
+        output_data[output_offset + x] += input_val * weight_val;
       }
     }
     input_data += input_height * input_width;
@@ -225,9 +410,139 @@ static int32_t dump_to_color(
   return 0;
 }
 
+
+static int32_t nearest_interpolate_new(float *output_data,
+                                   float *input_data,
+                                   float *weight,
+                                   float *weight_scale,
+                                   int32_t stride,
+                                   int32_t channels,
+                                   int32_t output_height,
+                                   int32_t output_width,
+                                   int32_t input_height,
+                                   int32_t input_width,
+                                   float scale_h,
+                                   float scale_w) {
+    // std::cout << "Debug: " << "File: " << __FILE__  << " | Function: " << __FUNCTION__<< " | Line: " << __LINE__ << std::endl;    
+    // std::cout << "stride: " << stride << std::endl;   
+    // for (int i = 0; i < 4; ++i) {
+    //   std::cout << "weight_scale[" << i << "]: " << weight_scale[i] << std::endl;
+    // }
+    float weight_scale_const = 1.0f; 
+    weight_scale = &weight_scale_const;
+    //std::cout << "Debug: " << "File: " << __FILE__  << " | Function: " << __FUNCTION__<< " | Line: " << __LINE__ << std::endl;                      
+    float32x4_t weight_scale_val = vmulq_n_f32(vld1q_f32(weight_scale), stride);
+    //std::cout << "Debug: " << "File: " << __FILE__  << " | Function: " << __FUNCTION__<< " | Line: " << __LINE__ << std::endl;
+    for (int32_t c = 0; c < channels; ++c) {
+        for (int32_t y = 0; y < output_height; ++y) {
+            int32_t idx_y = y / scale_h;  // 根据垂直比例缩放获取对应的输入数据索引
+            int32_t output_offset = output_width * y;
+
+            for (int32_t x = 0; x < output_width; x += 4) {
+                int32_t idx_x = x / scale_w;  // 根据水平比例缩放获取对应的输入数据索引
+
+                // 加载权重值
+                float32x4_t weight_val_vector = vld1q_f32(&weight[y * output_width + x]);
+                float32x4_t weight_data = vmulq_f32(weight_val_vector, weight_scale_val);
+
+                // 加载对应的输入数据值
+                float32x4_t x_11 = vdupq_n_f32(input_data[idx_y * input_width + idx_x]);
+
+                // 计算插值结果
+                float32x4_t result = vmulq_f32(x_11, weight_data);
+
+                // 将插值结果加到输出数据中
+                float32x4_t current_output = vld1q_f32(&output_data[output_offset + x]);
+                current_output = vaddq_f32(current_output, result);
+                vst1q_f32(&output_data[output_offset + x], current_output);
+            }
+        }
+        input_data += input_height * input_width;  // 移动到下一个通道
+        weight += output_height * output_width;  // 移动到下一个权重块
+    }
+
+    return 0;
+}
+
+int postprocess_v1_new(std::vector<hbDNNTensor> &tensors,
+                std::vector<float> &points,
+                int max_disp) {
+    std::cout << "Debug: " << "File: " << __FILE__  << " | Function: " << __FUNCTION__<< " | Line: " << __LINE__ << std::endl;
+    int low_max_stride_ = 2;
+
+    // 刷新内存缓存
+    for (int32_t i = 0; i < 2; i++) {
+        hbSysFlushMem(&(TENSOR_SYSMEM(tensors[i], 0)), HB_SYS_MEM_CACHE_INVALIDATE);
+    }
+
+    // 获取 tensor[0] 的信息（int32 类型）
+    int32_t *cost_data = reinterpret_cast<int32_t *>(TENSOR_SYSMEM(tensors[0], 0).virAddr);
+    int32_t *cost_valid_shape = tensors[0].properties.validShape.dimensionSize;
+    int32_t cost_aligned_shape[4];
+    cost_aligned_shape[0] = cost_valid_shape[0];
+    cost_aligned_shape[1] = cost_valid_shape[1];
+    cost_aligned_shape[2] = ALIGN_32(cost_valid_shape[2]);
+    cost_aligned_shape[3] = ALIGN_32(cost_valid_shape[3]);
+    float *cost_scale = tensors[0].properties.scale.scaleData;
+
+    int32_t unflod_c = cost_valid_shape[1];
+    int32_t unflod_h = cost_valid_shape[2];
+    int32_t unflod_w = cost_valid_shape[3];
+
+    //std::cout << "unflod_c: " << unflod_c << " unflod_h:" << unflod_h << " unfold_w: " << unflod_w << std::endl;
+
+    // 获取 tensor[1] 的信息（float32 类型）
+    float *spg_data = reinterpret_cast<float *>(TENSOR_SYSMEM(tensors[1], 0).virAddr);
+    int32_t *spg_valid_shape = tensors[1].properties.validShape.dimensionSize;
+    float *spg_scale = tensors[1].properties.scale.scaleData;
+
+    int32_t spg_unflod_c = spg_valid_shape[1];
+    int32_t spg_unflod_h = spg_valid_shape[2];
+    int32_t spg_unflod_w = spg_valid_shape[3];
+
+    std::vector<float> feat(unflod_c * unflod_h * unflod_w);
+    // std::cout << "Debug: " << "File: " << __FILE__  << " | Function: " << __FUNCTION__<< " | Line: " << __LINE__ << std::endl;
+    // std::cout << "cost data scale type: " << tensors[0].properties.quantiType << std::endl;
+    // std::cout << "spg data scale type: " << tensors[1].properties.quantiType << std::endl;
+    // for (int i = 0; i < 4; ++i) {
+    //   std::cout << "cost_scale[" << i << "]: " << cost_scale[i] << std::endl;
+    // } 
+    // 解量化 feat 数据
+    {
+        ScopeProcessTime t("Dequantize feat");
+        Dequantize(feat.data(), cost_data, cost_scale, cost_valid_shape, cost_aligned_shape);
+    }
+
+    low_max_stride_ = spg_unflod_h / unflod_h;
+
+    // 计算插值输出的尺寸
+    int32_t feat_h = unflod_h * low_max_stride_;
+    int32_t feat_w = unflod_w * low_max_stride_;
+    points.resize(feat_h * feat_w, 0.f);
+
+    //std::cout << "feat_h: " << feat_h << " feat_w:" << feat_w << std::endl;
+    //std::cout << "Debug: " << "File: " << __FILE__  << " | Function: " << __FUNCTION__<< " | Line: " << __LINE__ << std::endl;
+    // 调用最近邻插值函数
+    nearest_interpolate_new(points.data(),
+                        feat.data(),
+                        spg_data,
+                        spg_scale,
+                        max_disp,
+                        unflod_c,
+                        feat_h,
+                        feat_w,
+                        unflod_h,
+                        unflod_w,
+                        low_max_stride_,
+                        low_max_stride_);
+
+    return 0;
+}
+
 int postprocess_v1(std::vector<hbDNNTensor> &tensors,
                 std::vector<float> &points,
                 int max_disp) {
+  // std::cout << "Debug: " << "File: " << __FILE__  << " | Function: " << __FUNCTION__<< " | Line: " << __LINE__ << std::endl;
   int low_max_stride_ = 2;
   for (int32_t i = 0; i < 2; i++) {
     hbSysFlushMem(&(TENSOR_SYSMEM(tensors[i], 0)), HB_SYS_MEM_CACHE_INVALIDATE);
@@ -236,16 +551,17 @@ int postprocess_v1(std::vector<hbDNNTensor> &tensors,
   int32_t *cost_data =
       reinterpret_cast<int32_t *>(TENSOR_SYSMEM(tensors[0], 0).virAddr);
   int32_t *cost_valid_shape = tensors[0].properties.validShape.dimensionSize;
-  int32_t cost_aligned_shape[4];
-  cost_aligned_shape[0] = cost_valid_shape[0];
-  cost_aligned_shape[1] = cost_valid_shape[1];
-  cost_aligned_shape[2] = ALIGN_32(cost_valid_shape[2]);
-  cost_aligned_shape[3] = ALIGN_32(cost_valid_shape[3]);
+  int32_t *cost_aligned_shape = tensors[0].properties.alignedShape.dimensionSize;;
+  // cost_aligned_shape[0] = cost_valid_shape[0];
+  // cost_aligned_shape[1] = cost_valid_shape[1];
+  // cost_aligned_shape[2] = ALIGN_32(cost_valid_shape[2]);
+  // cost_aligned_shape[3] = ALIGN_32(cost_valid_shape[3]);
   float *cost_scale = tensors[0].properties.scale.scaleData;
   int32_t unflod_c = cost_valid_shape[1];
   int32_t unflod_h = cost_valid_shape[2];
   int32_t unflod_w = cost_valid_shape[3];
-
+  // std::cout <<" unflod_h:" << unflod_h << " unfold_w: " << unflod_w << std::endl;
+  // std::cout <<" cost_aligned_shape[2]:" << cost_aligned_shape[2] << " cost_aligned_shape[3]: " << cost_aligned_shape[3] << std::endl;
   int16_t *spg_data = reinterpret_cast<int16_t *>(TENSOR_SYSMEM(tensors[1], 0).virAddr);
   int32_t *spg_valid_shape = tensors[1].properties.validShape.dimensionSize;
   float *spg_scale = tensors[1].properties.scale.scaleData;
@@ -253,11 +569,14 @@ int postprocess_v1(std::vector<hbDNNTensor> &tensors,
   int32_t spg_unflod_c = spg_valid_shape[1];
   int32_t spg_unflod_h = spg_valid_shape[2];
   int32_t spg_unflod_w = spg_valid_shape[3];
-
+  //std::cout << "Debug: " << "File: " << __FILE__  << " | Function: " << __FUNCTION__<< " | Line: " << __LINE__ << std::endl;
+  // RCLCPP_WARN(node->get_logger(), "Debug: " << "File: " << __FILE__  << " | Function: " << __FUNCTION__<< " | Line: " << __LINE__ );
   std::vector<float> feat(unflod_c * unflod_h * unflod_w);
   {
     ScopeProcessTime t("Dequantize feat");
-    Dequantize(
+    // Dequantize(
+    //     feat.data(), cost_data, cost_scale, cost_valid_shape, cost_aligned_shape);
+    DequantizeNoNeon(
         feat.data(), cost_data, cost_scale, cost_valid_shape, cost_aligned_shape);
   }
   low_max_stride_ = spg_unflod_h / unflod_h;
@@ -265,7 +584,7 @@ int postprocess_v1(std::vector<hbDNNTensor> &tensors,
   int32_t feat_h = unflod_h * low_max_stride_;
   int32_t feat_w = unflod_w * low_max_stride_;
   points.resize(feat_h * feat_w, 0.f);
-
+  //std::cout << "feat_h: " << feat_h <<" feat_w:" << feat_w << std::endl;
   nearest_interpolate(points.data(),
                       feat.data(),
                       spg_data,
@@ -278,8 +597,12 @@ int postprocess_v1(std::vector<hbDNNTensor> &tensors,
                       unflod_w,
                       low_max_stride_,
                       low_max_stride_);
+  
+  //std::cout << "Debug: " << "File: " << __FILE__  << " | Function: " << __FUNCTION__<< " | Line: " << __LINE__ << std::endl;
   return 0;
 }
+
+
 
 int postprocess_v2(std::vector<hbDNNTensor> &tensors,
                 std::vector<float> &points,
@@ -288,7 +611,8 @@ int postprocess_v2(std::vector<hbDNNTensor> &tensors,
     hbSysFlushMem(&(TENSOR_SYSMEM(tensors[i], 0)),
         HB_SYS_MEM_CACHE_INVALIDATE);
   }
-
+  //std::cout << "Debug: " << "File: " << __FILE__  << " | Function: " << __FUNCTION__<< " | Line: " << __LINE__ << std::endl;
+  
   // get shape info
   int32_t *disp_shape = tensors[0].properties.validShape.dimensionSize;
   int c_dim = disp_shape[1];
@@ -368,6 +692,7 @@ int postprocess_v3(std::vector<hbDNNTensor> &tensors,
   std::vector<float> infer_points, init_points;           
   std::vector<hbDNNTensor> infer_disp_tensor(tensors.begin(), tensors.begin() + 2);
   std::vector<hbDNNTensor> init_disp_tensor(tensors.begin() + 2, tensors.begin() + 4);
+  std::cout << "Debug: " << "File: " << __FILE__  << " | Function: " << __FUNCTION__<< " | Line: " << __LINE__ << std::endl;
   postprocess_v2(infer_disp_tensor, infer_points, max_disp);
   if (uncertainty_th > 0.0f) {
     postprocess_v2(init_disp_tensor, init_points, max_disp);
@@ -402,7 +727,7 @@ static int32_t print_model_info(hbPackedDNNHandle_t *packed_dnn_handle)
       "hbDNNGetModelHandle failed");
 
   std::cout << "Model info:\nmodel_name: " << model_name_list[0] << std::endl;
-
+  std::cout << "Debug: " << "File: " << __FILE__  << " | Function: " << __FUNCTION__<< " | Line: " << __LINE__ << std::endl;
   int32_t input_count = 0;
   int32_t output_count = 0;
   HB_CHECK_SUCCESS(hbDNNGetInputCount(&input_count, dnn_handle),
@@ -476,7 +801,8 @@ int32_t StereonetProcess::prepare_input_tensor(std::vector<hbDNNTensor> &input_t
   // hbDNNTensorProperties properties;
   hbDNNGetInputCount(&input_count, dnn_handle);
   input_tensor.resize(input_count);
-
+  std::cout << "Debug: " << "File: " << __FILE__  << " | Function: " << __FUNCTION__<< " | Line: " << __LINE__ << std::endl;
+  std::cout << "input_count: " << input_count << std::endl;
   hbDNNTensorProperties properties = {0};
   for (int i = 0; i < input_tensor.size(); ++i) {
     auto &tensor = input_tensor[i];
@@ -512,13 +838,27 @@ int32_t StereonetProcess::prepare_input_tensor(std::vector<hbDNNTensor> &input_t
     get_hw(properties, model_h, model_w);
     // check input tensor type
     if (properties.tensorType == HB_DNN_IMG_TYPE_NV12_SEPARATE) {
-      HB_CHECK_SUCCESS(hbSysAllocCachedMem(&TENSOR_SYSMEM(tensor, 0), properties.alignedByteSize),
-                       "hbSysAllocCachedMem failed");
-      TENSOR_SYSMEM(tensor, 0).memSize = properties.alignedByteSize;
+      // HB_CHECK_SUCCESS(hbSysAllocCachedMem(&TENSOR_SYSMEM(tensor, 0), properties.alignedByteSize),
+      //                  "hbSysAllocCachedMem failed");
+      // TENSOR_SYSMEM(tensor, 0).memSize = properties.alignedByteSize;
+      HB_CHECK_SUCCESS(hbSysAllocCachedMem(&TENSOR_SYSMEM(tensor, 0), model_h * model_w * 2),
+          "hbSysAllocCachedMem failed"); 
+      TENSOR_SYSMEM(tensor, 0).memSize = model_h * model_w * 2;
+      HB_CHECK_SUCCESS(hbSysAllocCachedMem(&TENSOR_SYSMEM(tensor, 1), model_h * model_w),
+          "hbSysAllocCachedMem failed"); 
+      TENSOR_SYSMEM(tensor, 1).memSize = model_h * model_w;
     } else if (properties.tensorType == HB_DNN_IMG_TYPE_NV12) {
-      HB_CHECK_SUCCESS(hbSysAllocCachedMem(&TENSOR_SYSMEM(tensor, 0), (3 * model_h * model_w) / 2),
-          "hbSysAllocCachedMem failed");
-      TENSOR_SYSMEM(tensor, 0).memSize = (3 * model_h * model_w) / 2;
+      if (properties.alignedShape.dimensionSize[0] == 2) {
+          std::cout << "Debug: " << "File: " << __FILE__  << " | Function: " << __FUNCTION__<< " | Line: " << __LINE__ << std::endl;
+          HB_CHECK_SUCCESS(hbSysAllocCachedMem(&TENSOR_SYSMEM(tensor, 0), 3 * model_h * model_w),
+          "hbSysAllocCachedMem failed"); 
+          TENSOR_SYSMEM(tensor, 0).memSize = 3 * model_h * model_w;
+      } else {
+          HB_CHECK_SUCCESS(hbSysAllocCachedMem(&TENSOR_SYSMEM(tensor, 0), (3 * model_h * model_w) / 2),
+          "hbSysAllocCachedMem failed"); 
+          TENSOR_SYSMEM(tensor, 0).memSize = (3 * model_h * model_w) / 2;
+      }
+
     } else {
       return -1;
     }
@@ -534,6 +874,8 @@ static int32_t prepare_output_tensor(std::vector<hbDNNTensor> &output_tensor,
   // hbDNNTensorProperties properties;
   hbDNNGetOutputCount(&output_count, dnn_handle);
   output_tensor.resize(output_count);
+  std::cout << "Debug: " << "File: " << __FILE__  << " | Function: " << __FUNCTION__<< " | Line: " << __LINE__ << std::endl;
+  std::cout << "output_count: " << output_count << std::endl;
   for (i = 0; i < output_count; ++i) {
     HB_CHECK_SUCCESS(
         hbDNNGetOutputTensorProperties(&output_tensor[i].properties, dnn_handle, i),
@@ -672,6 +1014,65 @@ int StereonetProcess::set_tensor_idle(int tensor_id) {
   return -1;
 }
 
+void mat2tensor_seperate(const cv::Mat &left_nv12_mat, const cv::Mat &right_nv12_mat, hbDNNTensor *input_tensor) {
+    auto data0 = input_tensor->sysMem[0].virAddr;
+    auto data1 = input_tensor->sysMem[1].virAddr;
+    hbDNNTensorProperties Properties = input_tensor->properties;
+    int input_h = Properties.validShape.dimensionSize[2];  // Should be 640
+    int input_w = Properties.validShape.dimensionSize[3];  // Should be 1280
+
+    // NV12 format specifics: Y-plane is width*height, UV-plane is width*height/2
+    int y_size = input_w * input_h;
+    int uv_size = input_w * input_h / 2;
+
+    // Ensure the memory is large enough (2 images, 3 channels, each 640x1280)
+    uint8_t* tensor_data0 = reinterpret_cast<uint8_t*>(data0);
+    uint8_t* tensor_data1 = reinterpret_cast<uint8_t*>(data1);
+    //std::cout << "Debug: " << "File: " << __FILE__  << " | Function: " << __FUNCTION__<< " | Line: " << __LINE__ << std::endl;
+    // 复制左图 Y 数据到 data0 的前部分
+    memcpy(tensor_data0, left_nv12_mat.data, y_size);  // 复制左图的 Y 平面
+    //std::cout << "Debug: " << "File: " << __FILE__  << " | Function: " << __FUNCTION__<< " | Line: " << __LINE__ << std::endl;
+
+    // 复制右图 Y 数据到 data0 的后部分
+    memcpy(tensor_data0 + y_size, right_nv12_mat.data, y_size);  // 复制右图的 Y 平面
+    //std::cout << "Debug: " << "File: " << __FILE__  << " | Function: " << __FUNCTION__<< " | Line: " << __LINE__ << std::endl;
+    // 复制左图 UV 数据到 data1 的前部分
+    memcpy(tensor_data1, left_nv12_mat.data + y_size, uv_size);  // 复制左图的 UV 平面
+    //std::cout << "Debug: " << "File: " << __FILE__  << " | Function: " << __FUNCTION__<< " | Line: " << __LINE__ << std::endl;
+    // 复制右图 UV 数据到 data1 的后部分
+    memcpy(tensor_data1 + uv_size, right_nv12_mat.data + y_size, uv_size);  //
+    //std::cout << "Debug: " << "File: " << __FILE__  << " | Function: " << __FUNCTION__<< " | Line: " << __LINE__ << std::endl;
+}
+
+void mat2tensor_integrate(const cv::Mat &left_nv12_mat, const cv::Mat &right_nv12_mat, hbDNNTensor *input_tensor) {
+    auto data = input_tensor->sysMem[0].virAddr;
+    hbDNNTensorProperties Properties = input_tensor->properties;
+    int input_h = Properties.validShape.dimensionSize[2];  
+    int input_w = Properties.validShape.dimensionSize[3]; 
+
+    // NV12 格式的细节：Y平面是 width*height，UV平面是 width*height/2
+    int y_size = input_w * input_h;       
+    int uv_size = input_w * input_h / 2;   
+
+    // 确保内存足够大（2个图像，每个图像有3个通道，大小是640x1280）
+    uint8_t* tensor_data = reinterpret_cast<uint8_t*>(data);
+    //std::cout << "Debug: " << "File: " << __FILE__  << " | Function: " << __FUNCTION__<< " | Line: " << __LINE__ << std::endl;
+    // memcpy(tensor_data, left_nv12_mat.data, y_size);  // 复制 Y 平面
+    // memcpy(tensor_data + y_size, left_nv12_mat.data + y_size, uv_size);  // 复制 UV 平面
+    // //std::cout << "Debug: " << "File: " << __FILE__  << " | Function: " << __FUNCTION__<< " | Line: " << __LINE__ << std::endl;
+    // // 复制右图的数据（index 1）
+    // memcpy(tensor_data + y_size + uv_size, right_nv12_mat.data, y_size);  // 复制 Y 平面
+    // memcpy(tensor_data + y_size + uv_size + y_size, right_nv12_mat.data + y_size, uv_size);  // 复制 UV 平面
+    //std::cout << "Debug: " << "File: " << __FILE__  << " | Function: " << __FUNCTION__<< " | Line: " << __LINE__ << std::endl;
+    memcpy(tensor_data, left_nv12_mat.data, y_size);  // 复制左图的 Y 平面
+    memcpy(tensor_data + y_size, right_nv12_mat.data, y_size);  // 复制右图的 Y 平面
+
+    // 再复制左右图的 UV 数据
+    memcpy(tensor_data + y_size * 2, left_nv12_mat.data + y_size, uv_size);  // 复制左图的 UV 平面
+    memcpy(tensor_data + y_size * 2 + uv_size, right_nv12_mat.data + y_size, uv_size);  // 复制右图的 UV 平面
+
+}
+
 int StereonetProcess::stereonet_inference(
     const cv::Mat &left_img,
     const cv::Mat &right_img,
@@ -681,7 +1082,12 @@ int StereonetProcess::stereonet_inference(
   int idle_tensor_id = -1;
   hbDNNTaskHandle_t task_handle = nullptr;
   cv::Mat left_img_nv12, right_img_nv12;
-
+  int width = left_img.cols;
+  int height = right_img.rows;
+  bool flag = false;
+  //std::cout << "Debug: " << "File: " << __FILE__  << " | Function: " << __FUNCTION__<< " | Line: " << __LINE__ << std::endl;
+  //std::cout << "图像宽度: " << width << std::endl;
+  //std::cout << "图像高度: " << height << std::endl;
   if ((idle_tensor_id = get_idle_tensor()) == -1) {
     std::cout << "get_idle_tensor failed" << std::endl;
     return StereonetErrorCode::TENSOR_BUSY;
@@ -689,41 +1095,65 @@ int StereonetProcess::stereonet_inference(
   if (is_nv12) {
     left_img_nv12 = left_img;
     right_img_nv12 = right_img;
+    // std::cout << "Debug: " << "File: " << __FILE__  << " | Function: " << __FUNCTION__<< " | Line: " << __LINE__ << std::endl;
   } else {
     ScopeProcessTime t("bgr_to_nv12");
     image_conversion::bgr_to_nv12(left_img, left_img_nv12);
     image_conversion::bgr_to_nv12(right_img, right_img_nv12);
+    // std::cout << "Debug: " << "File: " << __FILE__  << " | Function: " << __FUNCTION__<< " | Line: " << __LINE__ << std::endl;
   }
-
+  // std::cout << "Debug: " << "File: " << __FILE__  << " | Function: " << __FUNCTION__<< " | Line: " << __LINE__ << std::endl;
   if (input_tensor_type_ == HB_DNN_IMG_TYPE_NV12_SEPARATE) {
-    hbSysWriteMem(&TENSOR_SYSMEM(input_tensors_[idle_tensor_id][0], 0),
-        (char *)left_img_nv12.data,
-        TENSOR_SYSMEM(input_tensors_[idle_tensor_id][0], 0).memSize);
-
-    hbSysWriteMem(&TENSOR_SYSMEM(input_tensors_[idle_tensor_id][1], 0),
-        (char *) left_img_nv12.data + TENSOR_SYSMEM(input_tensors_[idle_tensor_id][0], 0).memSize,
-        TENSOR_SYSMEM(input_tensors_[idle_tensor_id][1], 0).memSize);
-
-    hbSysWriteMem(&TENSOR_SYSMEM(input_tensors_[idle_tensor_id][2], 0),
-        (char *)right_img_nv12.data,
-        TENSOR_SYSMEM(input_tensors_[idle_tensor_id][2], 0).memSize);
-
-    hbSysWriteMem(&TENSOR_SYSMEM(input_tensors_[idle_tensor_id][3], 0),
-        (char *) right_img_nv12.data + TENSOR_SYSMEM(input_tensors_[idle_tensor_id][2], 0).memSize,
-        TENSOR_SYSMEM(input_tensors_[idle_tensor_id][3], 0).memSize);
-
+    // std::cout << "Debug: " << "File: " << __FILE__  << " | Function: " << __FUNCTION__<< " | Line: " << __LINE__ << std::endl;
+    // std::cout << "input_tensor_type_ == HB_DNN_IMG_TYPE_NV12_SEPARATE" << std::endl;
+    // hbSysWriteMem(&TENSOR_SYSMEM(input_tensors_[idle_tensor_id][0], 0),
+    //     (char *)left_img_nv12.data,
+    //     TENSOR_SYSMEM(input_tensors_[idle_tensor_id][0], 0).memSize);
+    // // std::cout << "Debug: " << "File: " << __FILE__  << " | Function: " << __FUNCTION__<< " | Line: " << __LINE__ << std::endl;
+    // // std::cout << "Debug: " << "File: " << __FILE__  << " | Function: " << __FUNCTION__<< " | Line: " << __LINE__ << std::endl;
+    // hbSysWriteMem(&TENSOR_SYSMEM(input_tensors_[idle_tensor_id][0], 0),
+    //     (char *) left_img_nv12.data + TENSOR_SYSMEM(input_tensors_[idle_tensor_id][0], 0).memSize,
+    //     TENSOR_SYSMEM(input_tensors_[idle_tensor_id][1], 0).memSize);
+    // // std::cout << "Debug: " << "File: " << __FILE__  << " | Function: " << __FUNCTION__<< " | Line: " << __LINE__ << std::endl;
+    // hbSysWriteMem(&TENSOR_SYSMEM(input_tensors_[idle_tensor_id][0], 1),
+    //     (char *)right_img_nv12.data,
+    //     TENSOR_SYSMEM(input_tensors_[idle_tensor_id][2], 0).memSize);
+    // // std::cout << "Debug: " << "File: " << __FILE__  << " | Function: " << __FUNCTION__<< " | Line: " << __LINE__ << std::endl;
+    // hbSysWriteMem(&TENSOR_SYSMEM(input_tensors_[idle_tensor_id][0], 1),
+    //     (char *) right_img_nv12.data + TENSOR_SYSMEM(input_tensors_[idle_tensor_id][0], 1).memSize,
+    //     TENSOR_SYSMEM(input_tensors_[idle_tensor_id][3], 0).memSize);
+    // std::cout << "Debug: " << "File: " << __FILE__  << " | Function: " << __FUNCTION__<< " | Line: " << __LINE__ << std::endl;
+    mat2tensor_seperate(left_img_nv12, right_img_nv12, input_tensors_[idle_tensor_id].data());
+    // std::cout << "Debug: " << "File: " << __FILE__  << " | Function: " << __FUNCTION__<< " | Line: " << __LINE__ << std::endl;
     hbSysFlushMem(&TENSOR_SYSMEM(input_tensors_[idle_tensor_id][0], 0), HB_SYS_MEM_CACHE_CLEAN);
-    hbSysFlushMem(&TENSOR_SYSMEM(input_tensors_[idle_tensor_id][1], 0), HB_SYS_MEM_CACHE_CLEAN);
-    hbSysFlushMem(&TENSOR_SYSMEM(input_tensors_[idle_tensor_id][2], 0), HB_SYS_MEM_CACHE_CLEAN);
-    hbSysFlushMem(&TENSOR_SYSMEM(input_tensors_[idle_tensor_id][3], 0), HB_SYS_MEM_CACHE_CLEAN);
+    // std::cout << "Debug: " << "File: " << __FILE__  << " | Function: " << __FUNCTION__<< " | Line: " << __LINE__ << std::endl;
+    hbSysFlushMem(&TENSOR_SYSMEM(input_tensors_[idle_tensor_id][0], 1), HB_SYS_MEM_CACHE_CLEAN);
+    // std::cout << "Debug: " << "File: " << __FILE__  << " | Function: " << __FUNCTION__<< " | Line: " << __LINE__ << std::endl;
+    
   } else if (input_tensor_type_ == HB_DNN_IMG_TYPE_NV12) {
-    hbSysWriteMem(&TENSOR_SYSMEM(input_tensors_[idle_tensor_id][0], 0), (char *)left_img_nv12.data,
-                  TENSOR_SYSMEM(input_tensors_[idle_tensor_id][0], 0).memSize);
-    hbSysWriteMem(&TENSOR_SYSMEM(input_tensors_[idle_tensor_id][1], 0), (char *)right_img_nv12.data,
-                  TENSOR_SYSMEM(input_tensors_[idle_tensor_id][1], 0).memSize);
+    //std::cout << "Debug: " << "File: " << __FILE__  << " | Function: " << __FUNCTION__<< " | Line: " << __LINE__ << std::endl;
+    //std::cout << "input_tensor_type_ == HB_DNN_IMG_TYPE_NV12" << std::endl;
+    hbDNNTensor input;
+    HB_CHECK_SUCCESS(
+        hbDNNGetInputTensorProperties(&input.properties, dnn_handle_, 0),
+        "hbDNNGetInputTensorProperties failed");
+    if (input.properties.alignedShape.dimensionSize[0] == 2) {
+      std::cout << "Debug: " << "File: " << __FILE__  << " | Function: " << __FUNCTION__<< " | Line: " << __LINE__ << std::endl;
+      mat2tensor_integrate(left_img_nv12, right_img_nv12, input_tensors_[idle_tensor_id].data());
+      flag = true;
+      //std::cout << "Debug: " << "File: " << __FILE__  << " | Function: " << __FUNCTION__<< " | Line: " << __LINE__ << std::endl;
+      hbSysFlushMem(&TENSOR_SYSMEM(input_tensors_[idle_tensor_id][0], 0), HB_SYS_MEM_CACHE_CLEAN);
+      //std::cout << "Debug: " << "File: " << __FILE__  << " | Function: " << __FUNCTION__<< " | Line: " << __LINE__ << std::endl;
+    }else {
+      hbSysWriteMem(&TENSOR_SYSMEM(input_tensors_[idle_tensor_id][0], 0), (char *)left_img_nv12.data,
+                    TENSOR_SYSMEM(input_tensors_[idle_tensor_id][0], 0).memSize);
+      hbSysWriteMem(&TENSOR_SYSMEM(input_tensors_[idle_tensor_id][1], 0), (char *)right_img_nv12.data,
+                    TENSOR_SYSMEM(input_tensors_[idle_tensor_id][1], 0).memSize);
 
-    hbSysFlushMem(&TENSOR_SYSMEM(input_tensors_[idle_tensor_id][0], 0), HB_SYS_MEM_CACHE_CLEAN);
-    hbSysFlushMem(&TENSOR_SYSMEM(input_tensors_[idle_tensor_id][1], 0), HB_SYS_MEM_CACHE_CLEAN);
+      hbSysFlushMem(&TENSOR_SYSMEM(input_tensors_[idle_tensor_id][0], 0), HB_SYS_MEM_CACHE_CLEAN);
+      hbSysFlushMem(&TENSOR_SYSMEM(input_tensors_[idle_tensor_id][1], 0), HB_SYS_MEM_CACHE_CLEAN);
+    }
+
   } else {
     std::cout <<"\033[31m=> input tensor flush mem errror:"
               << tensor_type_to_str(input_tensor_type_) << "!\033[0m";
@@ -733,7 +1163,8 @@ int StereonetProcess::stereonet_inference(
   hbDNNInferCtrlParam infer_ctrl_param;
   HB_DNN_INITIALIZE_INFER_CTRL_PARAM(&infer_ctrl_param);
   hbDNNTensor *output = &output_tensors_[idle_tensor_id][0];
-
+  //std::cout << "Debug: " << "File: " << __FILE__  << " | Function: " << __FUNCTION__<< " | Line: " << __LINE__ << std::endl;
+  auto start = std::chrono::high_resolution_clock::now();
   ret = hbDNNInfer(&task_handle,
                    &output,
                    &input_tensors_[idle_tensor_id][0],
@@ -744,6 +1175,7 @@ int StereonetProcess::stereonet_inference(
     std::cout << "hbDNNInfer failed" << std::endl;
     return StereonetErrorCode::DNN_ERROR;
   }
+  //std::cout << "Debug: " << "File: " << __FILE__  << " | Function: " << __FUNCTION__<< " | Line: " << __LINE__ << std::endl;
   // wait task done
   {
     ScopeProcessTime t("hbDNNWaitTaskDone");
@@ -754,7 +1186,10 @@ int StereonetProcess::stereonet_inference(
       return StereonetErrorCode::DNN_ERROR;
     }
   }
-
+  auto end = std::chrono::high_resolution_clock::now();
+  std::chrono::duration<double, std::milli> duration = end - start;  
+  std::cout << "infer cost " << duration.count() << " ms" << std::endl;
+  // std::cout << "Debug: " << "File: " << __FILE__  << " | Function: " << __FUNCTION__<< " | Line: " << __LINE__ << std::endl;
   for (int32_t i = 0; i < output_count_; i++) {
     hbSysFlushMem(&(TENSOR_SYSMEM(output_tensors_[idle_tensor_id][i], 0)),
                   HB_SYS_MEM_CACHE_INVALIDATE);
@@ -769,17 +1204,24 @@ int StereonetProcess::stereonet_inference(
   }
 
   ScopeProcessTime t("postprocess");
+  start = std::chrono::high_resolution_clock::now();
   if (postprocess_ == "v1")
-  {
+  { 
+    //std::cout << "Debug: " << "File: " << __FILE__  << " | Function: " << __FUNCTION__<< " | Line: " << __LINE__ << std::endl;
     postprocess_v1(output_tensors_[idle_tensor_id], points, max_disp_);
+    // else postprocess_v1_compare(output_tensors_[idle_tensor_id], points, max_disp_);
   }
   else if (postprocess_ == "v2")
   {
+    // std::cout << "Debug: " << "File: " << __FILE__  << " | Function: " << __FUNCTION__<< " | Line: " << __LINE__ << std::endl;
     postprocess_v2(output_tensors_[idle_tensor_id], points, max_disp_);
   }
   else if (postprocess_ == "v3") {
     postprocess_v3(output_tensors_[idle_tensor_id], points, max_disp_, uncertainty_th_);
   }
+  end = std::chrono::high_resolution_clock::now();
+  duration = end - start;  
+  std::cout << "postprocess cost " << duration.count() << " ms" << std::endl;
   return StereonetErrorCode::OK;
 }
 

@@ -40,6 +40,8 @@ int StereoNetNode::inference(inference_data_t &inference_data,
  // cv::Mat resized_left_img, resized_right_img;
   cv::Mat &left_img = inference_data.left_sub_img.image;
   cv::Mat &right_img = inference_data.right_sub_img.image;
+  //std::cout << "Debug: " << "File: " << __FILE__  << " | Function: " << __FUNCTION__<< " | Line: " << __LINE__ << std::endl;
+  //std::cout << "width: " << left_img.cols << " height: " << left_img.rows << std::endl;
   is_nv12 = inference_data.left_sub_img.image_type == sub_image_type::NV12;
   if (is_nv12) {
     if (left_img.rows * 2 / 3 != model_input_h_ || left_img.cols != model_input_w_
@@ -67,7 +69,8 @@ int StereoNetNode::inference(inference_data_t &inference_data,
   inference_data.left_sub_img.origin_width = left_img.cols;
   inference_data.right_sub_img.origin_height = right_img.rows;
   inference_data.right_sub_img.origin_width = right_img.cols;
-
+  //std::cout << "Debug: " << "File: " << __FILE__  << " | Function: " << __FUNCTION__<< " | Line: " << __LINE__ << std::endl;
+  //std::cout << "width: " << left_img.cols << " height: " << left_img.rows << std::endl;
   return stereonet_process_->stereonet_inference(left_img, right_img,
                                                  is_nv12, points);
 }
@@ -210,6 +213,7 @@ int StereoNetNode::pub_visual_image(pub_data_t &pub_raw_data) {
         positive_idx = i;
         break;
       }
+
     }
     float percentile1 = compute_percentile(disp_vals, positive_idx, 0.1);
     float percentile2 = compute_percentile(disp_vals, positive_idx, 0.5);
@@ -455,6 +459,10 @@ int StereoNetNode::pub_rectified_image(const pub_data_t &pub_raw_data) {
 
     if (pub_rectified_bgr_) {
       pub_img_msg.encoding = "bgr8";
+
+
+
+      
       pub_img_msg.step = width * 3;
       size_t data_len = pub_img_msg.width * pub_img_msg.height * 3;
       pub_img_msg.data.resize(data_len);
@@ -802,6 +810,7 @@ void StereoNetNode::stereo_image_cb(const sensor_msgs::msg::Image::SharedPtr img
 }
 
 void StereoNetNode::inference_func() {
+  // std::cout << "Debug: " << "File: " << __FILE__  << " | Function: " << __FUNCTION__<< " | Line: " << __LINE__ << std::endl;
   int ret = 0;
   cv::Mat rectified_left_image, rectified_right_image;
   while (is_running_ && rclcpp::ok()) {
@@ -864,6 +873,9 @@ void StereoNetNode::dump_one_point_disparity(
 void StereoNetNode::convert_depth(pub_data_t &pub_raw_data) {
   int img_origin_width, img_origin_height;
   const cv::Mat &image = pub_raw_data.left_sub_img.image;
+  //std::cout << "Debug: " << "File: " << __FILE__  << " | Function: " << __FUNCTION__<< " | Line: " << __LINE__ << std::endl;
+  //std::cout << "width: " << image.cols << " height: " << image.rows << std::endl;
+
   std::vector<float> &points = pub_raw_data.points;
   std::vector<float> &image_size_points = pub_raw_data.image_size_points;
   cv::Mat &depth_img = pub_raw_data.depth_img;
@@ -871,10 +883,13 @@ void StereoNetNode::convert_depth(pub_data_t &pub_raw_data) {
   std::vector<float> resized_points;
   img_origin_width = pub_raw_data.left_sub_img.origin_width;
   img_origin_height = pub_raw_data.left_sub_img.origin_height;
-
+  //std::cout << "img_origin_width: " << img_origin_width << " img_origin_height: " << img_origin_height << std::endl;
   model_depth_img = cv::Mat(depth_h_, depth_w_, CV_16UC1);
+  //std::cout << "depth_w_: " << depth_w_ << " depth_h_: " << depth_h_ << std::endl;
   uint16_t *depth_data = (uint16_t *)model_depth_img.data;
   float factor = 1000 * (camera_fx * base_line);
+  // std::cout << "Debug: " << "File: " << __FILE__  << " | Function: " << __FUNCTION__<< " | Line: " << __LINE__ << std::endl;
+  // std::cout << "camera_fx: " << camera_fx << " base_line: " << base_line << std::endl;
   uint32_t num_pixels = points.size();
   for (uint32_t i = 0; i < num_pixels; ++i) {
     if (points[i] > 0) {
@@ -956,12 +971,13 @@ int StereoNetNode::start() {
                       model_input_w_, model_input_h_);
   RCLCPP_WARN(this->get_logger(), "\033[31m=> rectified fx: %f, fy: %f, cx: %f, cy: %f, base_line: :%f\033[0m", camera_fx, camera_fy, camera_cx, camera_cy, base_line);
   compare_visual_ = cv::Mat::zeros(cv::Size(depth_w_, depth_h_ * 2), CV_8UC3);
+  // std::cout << "Debug: " << "File: " << __FILE__  << " | Function: " << __FUNCTION__<< " | Line: " << __LINE__ << std::endl;
 
   is_running_ = true;
   work_thread_.emplace_back(std::make_shared<std::thread>(
       [this] { inference_func(); }));
-  work_thread_.emplace_back(std::make_shared<std::thread>(
-      [this] { inference_func(); }));
+  // work_thread_.emplace_back(std::make_shared<std::thread>(
+  //     [this] { inference_func(); }));
 
   return 0;
 }
@@ -1010,6 +1026,7 @@ void StereoNetNode::camera_config_parse(const std::string &file_path,
 }
 
 void StereoNetNode::parameter_configuration() {
+  // std::cout << "Debug: " << "File: " << __FILE__  << " | Function: " << __FUNCTION__<< " | Line: " << __LINE__ << std::endl;
   this->declare_parameter("camera_cx", 479.5f);
   this->get_parameter("camera_cx", camera_cx);
   RCLCPP_INFO_STREAM(this->get_logger(), "camera_cx: " << camera_cx);
@@ -1049,7 +1066,6 @@ void StereoNetNode::parameter_configuration() {
   this->declare_parameter("save_image_to_nv12", false);
   this->get_parameter("save_image_to_nv12", save_image_to_nv12_);
   RCLCPP_INFO_STREAM(this->get_logger(), "save_image_to_nv12: " << save_image_to_nv12_);
-
   this->declare_parameter("postprocess", "v1");
   this->get_parameter("postprocess", postprocess_);
   RCLCPP_INFO_STREAM(this->get_logger(), "postprocess: " << postprocess_);

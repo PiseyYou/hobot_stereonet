@@ -25,13 +25,15 @@ from launch.substitutions import LaunchConfiguration
 
 def generate_launch_description():
     stereo_calib_file_path = os.path.join(
-        get_package_share_directory("hobot_stereonet"), "config", "stereo.yaml"
+        get_package_share_directory("hobot_stereonet_new"), "config", "stereo.yaml"
     )
 
     stereonet_model_file_path =  os.path.join(
-        get_package_share_directory('hobot_stereonet'),
+        get_package_share_directory('hobot_stereonet_new'),
         'config',
-        'x5baseplus_alldata_woIsaac_yuv444.bin'
+        #'model.hbm'
+        #'x5baseplus_alldata_woIsaac_yuv444.bin'
+        'stereo.bin'
     )
 
     stereo_calib_path_arg = DeclareLaunchArgument(
@@ -76,7 +78,7 @@ def generate_launch_description():
     stereonet_node = IncludeLaunchDescription(
         PythonLaunchDescriptionSource(
             os.path.join(
-                get_package_share_directory("hobot_stereonet"),
+                get_package_share_directory("hobot_stereonet_new"),
                 "launch/stereonet_model.launch.py",
             )
         ),
@@ -86,7 +88,7 @@ def generate_launch_description():
             "alpha": LaunchConfiguration("visual_alpha"),
             "beta": LaunchConfiguration("visual_beta"),
             "stereonet_model_file_path": stereonet_model_file_path,
-            "postprocess": "v2",
+            "postprocess": "v1",
             "stereo_combine_mode": "1",
         }.items(),
     )

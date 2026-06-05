@@ -16,7 +16,7 @@ void image_conversion::nv12_to_bgr24_neon(uint8_t* nv12, uint8_t* bgr24, int wid
   uint8x8_t _vu64 = vdup_n_u8(64);
   int8x8_t _v52 = vdup_n_s8(52);
   int8x8_t _v25 = vdup_n_s8(25);
-  int8x8_t _v102 = vdup_n_s8(102);
+  int8x8_t _v102 = vdup_n_s8(102);  
   int16x8_t _v64 = vdupq_n_s16(64);
 
   for (int y = 0; y < height; y += 2)

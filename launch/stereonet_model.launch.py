@@ -95,7 +95,7 @@ def generate_launch_description():
 
     launch = declare_configurable_parameters(node_params)
     launch.append(Node(
-        package='hobot_stereonet',
+        package='hobot_stereonet_new',
         executable='stereonet_model_node',
         name=LaunchConfiguration('stereo_node_name'),
         output='screen',

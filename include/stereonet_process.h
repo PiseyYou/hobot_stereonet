@@ -10,7 +10,7 @@
 #include "dnn_platform/dnn_platform.h"
 
 #include "image_conversion.h"
-
+#include <chrono>
 #include "Eigen/Dense"
 
 #ifndef STEREO_INCLUDE_STEREONET_PROCESS_H_
