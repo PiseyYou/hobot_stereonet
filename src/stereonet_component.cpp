@@ -1,9 +1,11 @@
 //
 // Created by zhy on 7/1/24.
 //
+#include <algorithm>
 #include <arm_neon.h>
 #include <dirent.h>
 #include <rclcpp_components/register_node_macro.hpp>
+#include "reference_visualization.h"
 #include "stereonet_component.h"
 #include "pcl_filter.h"
 
@@ -89,97 +91,6 @@ int StereoNetNode::pub_depth_image(const pub_data_t &pub_raw_data) {
   return 0;
 }
 
-float compute_percentile(const std::vector<float> &sorted_arr, const int &positive_idx, const float &percentile) {
-  int idx = positive_idx + static_cast<int>(percentile * (sorted_arr.size() - positive_idx));
-  return sorted_arr[idx];
-}
-
-int compute_percentile(const std::vector<int> &sorted_arr, const int &positive_idx, const float &percentile) {
-  int idx = positive_idx + static_cast<int>(percentile * (sorted_arr.size() - positive_idx));
-  return sorted_arr[idx];
-}
-
-int custom_normalize(const cv::Mat &input, cv::Mat &output, const float &min_val, const float &max_val,
-                      const float &percentile1, const float &percentile2, const float &percentile3) {
-    input.forEach<float>([&output, &min_val, &max_val, &percentile1, &percentile2, &percentile3](float &pixel, const int *position) -> void {
-      uint8_t normalized_val = 0;
-      if (pixel <= 0) {
-        normalized_val = 0;
-      }
-      else if (pixel <= percentile1) {
-          normalized_val = ((pixel - min_val) / (percentile1 - min_val) * 0.25) * 255;
-      } else if (pixel <= percentile2) {
-          normalized_val = (0.25 + (pixel - percentile1) / (percentile2 - percentile1) * 0.25) * 255;
-      } else if (pixel <= percentile3) {
-          normalized_val = (0.5 + (pixel - percentile2) / (percentile3 - percentile2) * 0.25) * 255;
-      } else {
-          normalized_val = (0.75 + (pixel - percentile3) / (max_val - percentile3) * 0.25) * 255;
-      }
-
-      output.at<uint8_t>(position[0], position[1]) = normalized_val;
-  });
-
-  return 0;
-}
-
-int custom_normalize(const cv::Mat &input, cv::Mat &output, const int &min_val, const int &max_val,
-                      const int &percentile1, const int &percentile2, const int &percentile3) {
-    input.forEach<uint16_t>([&output, &min_val, &max_val, &percentile1, &percentile2, &percentile3](uint16_t &pixel, const int *position) -> void {
-      float pixel_float = static_cast<float>(pixel);
-      uint8_t normalized_val = 0;
-      if (pixel_float <= 0) {
-        normalized_val = 0;
-      }
-      else if (pixel_float <= percentile1) {
-          normalized_val = ((pixel_float - min_val) / (percentile1 - min_val) * 0.25) * 255;
-      } else if (pixel_float <= percentile2) {
-          normalized_val = (0.25 + (pixel_float - percentile1) / (percentile2 - percentile1) * 0.25) * 255;
-      } else if (pixel_float <= percentile3) {
-          normalized_val = (0.5 + (pixel_float - percentile2) / (percentile3 - percentile2) * 0.25) * 255;
-      } else {
-          normalized_val = (0.75 + (pixel_float - percentile3) / (max_val - percentile3) * 0.25) * 255;
-      }
-
-      output.at<uint8_t>(position[0], position[1]) = normalized_val;
-  });
-
-  return 0;
-}
-
-/*
-void mark_zero_positions_disp(const cv::Mat& mat1, cv::Mat& mat2) {
-  for (int i = 0; i < mat1.rows; ++i) {
-    for (int j = 0; j < mat1.cols; ++j) {
-      if (mat1.at<float>(i, j) <= 2) {
-          mat2.at<cv::Vec3b>(i + mat2.rows / 2, j) = cv::Vec3b(0, 0, 0);
-        }
-      }
-  }
-}
-*/
-
-/*
-void mark_zero_positions_depth(const cv::Mat& mat1, cv::Mat& mat2, const uint16_t &render_max_depth) {
-  for (int i = 0; i < mat1.rows; ++i) {
-    for (int j = 0; j < mat1.cols; ++j) {
-      if (mat1.at<uint16_t>(i, j) <= 0 || mat1.at<uint16_t>(i, j) > render_max_depth) {
-          mat2.at<cv::Vec3b>(i + mat2.rows / 2, j) = cv::Vec3b(0, 0, 0);
-        }
-      }
-  }
-}
-*/
-
-void mark_zero_positions(const cv::Mat& disp, const cv::Mat& depth, cv::Mat& visual, const uint16_t &render_max_depth) {
-  for (int i = 0; i < disp.rows; ++i) {
-    for (int j = 0; j < disp.cols; ++j) {
-      if (disp.at<float>(i, j) <= 0 || depth.at<uint16_t>(i, j) > render_max_depth) {
-          visual.at<cv::Vec3b>(i + visual.rows / 2, j) = cv::Vec3b(0, 0, 0);
-        }
-      }
-  }
-}
-
 int StereoNetNode::pub_visual_image(pub_data_t &pub_raw_data) {
   cv_bridge::CvImage img_bridge;
   sensor_msgs::msg::Image visual_img_msg;
@@ -198,171 +109,28 @@ int StereoNetNode::pub_visual_image(pub_data_t &pub_raw_data) {
   cv::Mat visual_img(bgr_image.rows * 2, bgr_image.cols, CV_8UC3);
   bgr_image.copyTo(visual_img(cv::Rect(0, 0, bgr_image.cols, bgr_image.rows)));
 
-  cv::Mat disp_mat(bgr_image.rows, bgr_image.cols, CV_32FC1, const_cast<float *>(points.data()));
-  cv::Mat feat_visual;
-  if (render_type_ == 0) {
-    disp_mat.convertTo(feat_visual, CV_8UC1, visual_alpha_, visual_beta_);
-  } else if (render_type_ == 1) {
-    // calc percentile
-    std::vector<float> disp_vals(points.size());
-    std::copy(points.begin(), points.end(), disp_vals.begin());
-    std::sort(disp_vals.begin(), disp_vals.end());
-    int positive_idx = 0;
-    for (int i = 0; i < disp_vals.size(); i++) {
-      if (disp_vals[i] > 0) {
-        positive_idx = i;
-        break;
-      }
-
-    }
-    float percentile1 = compute_percentile(disp_vals, positive_idx, 0.1);
-    float percentile2 = compute_percentile(disp_vals, positive_idx, 0.5);
-    float percentile3 = compute_percentile(disp_vals, positive_idx, 0.9);
-    
-    feat_visual = cv::Mat::zeros(disp_mat.size(), CV_8UC1);
-    // norm
-    custom_normalize(disp_mat, feat_visual, disp_vals[positive_idx], disp_vals[disp_vals.size() - 1], percentile1, percentile2, percentile3);
-  } else {
-    // calc percentile
-    std::vector<int> depth_vals;
-    depth_vals.reserve(depth_img.rows * depth_img.cols);
-    depth_img.forEach<uint16_t>([&depth_vals](uint16_t &pixel, const int *position) {
-        depth_vals.push_back(pixel);
-    });
-    std::sort(depth_vals.begin(), depth_vals.end());
-    int positive_idx = 0;
-    for (int i = 0; i < depth_vals.size(); i++) {
-      if (depth_vals[i] > 0) {
-        positive_idx = i;
-        break;
-      }
-    }
-    int percentile1 = compute_percentile(depth_vals, positive_idx, 0.1);
-    int percentile2 = compute_percentile(depth_vals, positive_idx, 0.5);
-    int percentile3 = compute_percentile(depth_vals, positive_idx, 0.9);
-    
-    feat_visual = cv::Mat::zeros(depth_img.size(), CV_8UC1);
-    // norm
-    custom_normalize(depth_img, feat_visual, depth_vals[positive_idx], depth_vals[depth_vals.size() - 1], percentile1, percentile2, percentile3);
+  cv::Mat disp_mat;
+  if (pub_raw_data.image_size_points.size() ==
+      static_cast<size_t>(bgr_image.rows * bgr_image.cols)) {
+    disp_mat = cv::Mat(bgr_image.rows, bgr_image.cols, CV_32FC1,
+                       pub_raw_data.image_size_points.data());
+  } else if (points.size() == static_cast<size_t>(depth_w_ * depth_h_)) {
+    disp_mat = cv::Mat(depth_h_, depth_w_, CV_32FC1,
+                       const_cast<float *>(points.data()));
   }
 
-  //  cv::convertScaleAbs(feat_visual, feat_visual, 2);
-  cv::applyColorMap(feat_visual,
-                    visual_img(cv::Rect(0, bgr_image.rows, bgr_image.cols, bgr_image.rows)),
-                    cv::COLORMAP_JET);
-
-  if (render_need_filter_ && render_type_ > 0)
-  {
-    // speckle filter
-    cv::Mat disp_norm;
-    cv::normalize(disp_mat, disp_norm, 0, 255, cv::NORM_MINMAX, CV_8UC1);
-    cv::filterSpeckles(disp_norm, 0, 10, 3);
-    cv::Mat mask_disp;
-    cv::threshold(disp_norm, mask_disp, 0, 1, cv::THRESH_BINARY);
-    mask_disp.convertTo(mask_disp, CV_32FC1);
-    cv::Mat disp_mat_filter = disp_mat.mul(mask_disp);
-    mark_zero_positions(disp_mat_filter, depth_img, visual_img, render_max_depth_);
-
-    if (depth_need_filter_)
-    {
-      // cv::Mat depth_norm;
-      // cv::normalize(depth_img, depth_norm, 0, 255, cv::NORM_MINMAX, CV_8UC1);
-      // cv::filterSpeckles(depth_norm, 0, 3000, 2);
-      // cv::Mat mask_dpth;
-      // cv::threshold(depth_norm, mask_dpth, 0, 1, cv::THRESH_BINARY);
-      // mask_dpth.convertTo(mask_dpth, CV_16UC1);
-      mask_disp.convertTo(mask_disp, CV_16UC1);
-      depth_img = depth_img.mul(mask_disp);
-      // depth_img = depth_img.mul(mask_dpth);
-    }
+  cv::Mat depth_for_visual = depth_img.empty() ? pub_raw_data.depth_img : depth_img;
+  if (!depth_for_visual.empty() && depth_for_visual.size() != bgr_image.size()) {
+    cv::resize(depth_for_visual, depth_for_visual, bgr_image.size(), 0, 0, cv::INTER_NEAREST);
   }
 
-  /*
-  if (render_type_ == 1) {
-    // speckle filter
-    cv::Mat disp_norm;
-    cv::normalize(disp_mat, disp_norm, 0, 255, cv::NORM_MINMAX, CV_8UC1);
-    cv::filterSpeckles(disp_norm, 0, 10, 3);
-    cv::Mat mask;
-    cv::threshold(disp_norm, mask, 0, 1, cv::THRESH_BINARY);
-    mask.convertTo(mask, CV_32FC1);
-    cv::Mat disp_mat_filter = disp_mat.mul(mask);
-    mark_zero_positions_disp(disp_mat_filter, visual_img);
-  }
-  if (render_type_ > 1)
-  {
-    // speckle filter
-    cv::Mat depth_norm;
-    cv::normalize(depth_img, depth_norm, 0, 255, cv::NORM_MINMAX, CV_8UC1);
-    cv::filterSpeckles(depth_norm, 0, 10, 3);
-    cv::Mat mask;
-    cv::threshold(depth_norm, mask, 0, 1, cv::THRESH_BINARY);
-    mask.convertTo(mask, CV_16UC1);
-    cv::Mat depth_img_filter = depth_img.mul(mask);
-    mark_zero_positions_depth(depth_img_filter, visual_img);
-  }
-  */
+  cv::Mat bottom_panel = reference_visualization::visualize_depth(depth_for_visual, bgr_image.size());
+  bottom_panel.copyTo(visual_img(cv::Rect(0, bgr_image.rows, bgr_image.cols, bgr_image.rows)));
 
-  int step_num = 6;
-  int x_step = bgr_image.cols / step_num;
-  int y_step = bgr_image.rows / step_num;
-  int start = 1;
-  // RCLCPP_WARN_ONCE(this->get_logger(), "=> x_step: %d, y_step: %d", x_step, y_step);
-  if (!depth_type_point_) {
-    start = 0;
-  }
-  for (int i = start; i < step_num; i++)
-  {
-    for (int j = start; j < step_num; j++)
-    {
-      // 横线
-      cv::line(visual_img, cv::Point2i(0, bgr_image.rows + i * y_step),
-               cv::Point2i(bgr_image.cols, bgr_image.rows + i * y_step),
-               cv::Scalar(255, 255, 255), 1);
-      // 竖线
-      cv::line(visual_img, cv::Point2i(j * x_step, bgr_image.rows),
-               cv::Point2i(j * x_step, bgr_image.rows * 2),
-               cv::Scalar(255, 255, 255), 1);
-
-      // 横线
-      cv::line(visual_img, cv::Point2i(0, i * y_step),
-               cv::Point2i(bgr_image.cols, i * y_step),
-               cv::Scalar(255, 255, 255), 1);
-      // 竖线
-      cv::line(visual_img, cv::Point2i(j * x_step, 0),
-               cv::Point2i(j * x_step, bgr_image.rows),
-               cv::Scalar(255, 255, 255), 1);
-      // 取出Z值
-      double distance;
-      cv::Point2i bgr_location, depth_location;
-      if (!depth_type_point_) {
-        auto z_region = cv::mean(depth_img(
-            cv::Rect(j * x_step, i * y_step, x_step, y_step)));
-        distance = static_cast<double>(z_region[0]) / 1000.0;
-        depth_location = cv::Point2i(j * x_step + 3 + x_step / 2,
-                                     bgr_image.rows + i * y_step - 3 + y_step / 2);
-        bgr_location = cv::Point2i(j * x_step + 3 + x_step / 2,
-                                   i * y_step - 3 + y_step / 2);
-      } else {
-        uint16_t Z = depth_img.at<uint16_t>(i * y_step, j * x_step);
-        distance = static_cast<double>(Z) / 1000.0;
-        depth_location = cv::Point2i(j * x_step + 3,
-                                   bgr_image.rows + i * y_step - 3);
-        bgr_location = cv::Point2i(j * x_step + 3, i * y_step - 3);
-      }
-
-      std::ostringstream ss;
-      ss << std::fixed << std::setprecision(2) << distance << "m";
-      double font_scale = 0.5;
-      cv::putText(visual_img, ss.str(), bgr_location,
-                  cv::FONT_HERSHEY_SIMPLEX, font_scale,
-                  cv::Scalar(255, 255, 255), 2);
-
-      cv::putText(visual_img, ss.str(), depth_location,
-                  cv::FONT_HERSHEY_SIMPLEX, font_scale,
-                  cv::Scalar(255, 255, 255), 2);
-    }
-  }
+  cv::Mat top_roi = visual_img(cv::Rect(0, 0, bgr_image.cols, bgr_image.rows));
+  cv::Mat bottom_roi = visual_img(cv::Rect(0, bgr_image.rows, bgr_image.cols, bgr_image.rows));
+  reference_visualization::draw_depth_grid(top_roi, depth_for_visual);
+  reference_visualization::draw_depth_grid(bottom_roi, depth_for_visual);
 
   if (depth_compare) {
     cv::putText(visual_img, "camera", cv::Point2i(3, 38),
@@ -375,7 +143,15 @@ int StereoNetNode::pub_visual_image(pub_data_t &pub_raw_data) {
     {
       std::lock_guard<std::mutex> lck(compare_visual_mtx_);
 
-      cv::hconcat(visual_img, compare_visual_, visual_img);
+      cv::Mat compare_visual = compare_visual_;
+      if (!compare_visual.empty() && compare_visual.rows != visual_img.rows) {
+        const int compare_width = std::max(1, compare_visual.cols * visual_img.rows / compare_visual.rows);
+        cv::resize(compare_visual, compare_visual, cv::Size(compare_width, visual_img.rows), 0, 0,
+                   cv::INTER_NEAREST);
+      }
+      if (!compare_visual.empty()) {
+        cv::hconcat(visual_img, compare_visual, visual_img);
+      }
     }
   }
 
@@ -432,7 +208,9 @@ int StereoNetNode::pub_visual_image(pub_data_t &pub_raw_data) {
       std::string disp_path = "./stereonet_images/disp" + ss.str() + ".pfm";
       std::string depth_path = "./stereonet_images/depth" + ss.str() + ".png";
       std::string visual_path = "./stereonet_images/visual" + ss.str() + ".png";
-      cv::imwrite(disp_path, disp_mat);
+      if (!disp_mat.empty()) {
+        cv::imwrite(disp_path, disp_mat);
+      }
       cv::imwrite(depth_path, depth_img);
       cv::imwrite(visual_path, visual_img);
       RCLCPP_WARN_STREAM(this->get_logger(), "=> save to: " << disp_path);
@@ -844,7 +622,8 @@ void StereoNetNode::inference_func() {
         const sub_image &right_sub_img = inference_data.right_sub_img;
         const cv::Mat &left_img = left_sub_img.image;
         cv::Mat depth;
-        pub_data_t pub_data{left_sub_img, right_sub_img, points, depth};
+        std::vector<float> image_size_points;
+        pub_data_t pub_data{left_sub_img, right_sub_img, points, image_size_points, depth};
         pub_func(pub_data);
 //        dump_one_point_disparity(pub_data,
 //            inference_data.right_sub_img.image, 659, 301);

@@ -20,6 +20,9 @@ find_package(sensor_msgs REQUIRED)
 find_package(cv_bridge REQUIRED)
 find_package(message_filters REQUIRED)
 
+set(CMAKE_CXX_STANDARD 17)
+set(CMAKE_CXX_STANDARD_REQUIRED ON)
+
 set(SYS_ROOT ${CMAKE_SYSROOT})
 message("PREFIX_PATH is " ${PREFIX_PATH})
 message("SYS_ROOT is " ${SYS_ROOT})
@@ -100,6 +103,7 @@ add_executable(
         src/stereonet_component.cpp
         src/stereonet_process.cpp
         src/image_conversion.cpp
+        src/reference_visualization.cpp
         src/node.cpp
 )
 
@@ -126,6 +130,7 @@ add_library(stereonet_model SHARED
         src/stereonet_component.cpp
         src/stereonet_process.cpp
         src/image_conversion.cpp
+        src/reference_visualization.cpp
         )
 
 ament_target_dependencies(stereonet_model
@@ -237,5 +242,18 @@ install(DIRECTORY
         data/
         DESTINATION share/${PROJECT_NAME}/data/
         )
+
+if(BUILD_TESTING)
+  find_package(ament_cmake_gtest REQUIRED)
+  ament_add_gtest(test_reference_visualization
+    test/test_reference_visualization.cpp
+    src/reference_visualization.cpp
+  )
+  target_include_directories(test_reference_visualization PRIVATE
+    ${PROJECT_SOURCE_DIR}/include
+    ${OpenCV_INCLUDE_DIRS}
+  )
+  target_link_libraries(test_reference_visualization ${OpenCV_LIBRARIES})
+endif()
 
 ament_package()        
