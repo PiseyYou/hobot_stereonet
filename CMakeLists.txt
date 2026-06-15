@@ -81,6 +81,10 @@ link_directories(
 )
 
 set(DNN_LIBS "")
+set(ALOG_LIBRARY alog)
+if(EXISTS "/usr/hobot/lib/libalog.so.1")
+    set(ALOG_LIBRARY "/usr/hobot/lib/libalog.so.1")
+endif()
 
 if(PLATFORM_S100)
     message("hobot_stereonet build platform S100")
@@ -112,7 +116,7 @@ target_link_libraries(stereonet_model_node
         ${sensor_msgs_LIBRARIES}
         ${OpenCV_LIBRARIES}
         #opencv_world
-        alog
+        ${ALOG_LIBRARY}
         gflags
         ${DNN_LIBS}
         pthread
@@ -146,7 +150,7 @@ target_link_libraries(stereonet_model
         ${sensor_msgs_LIBRARIES}
         ${OpenCV_LIBRARIES}
         #opencv_world
-        alog
+        ${ALOG_LIBRARY}
         gflags
         ${DNN_LIBS}
         pthread
@@ -243,17 +247,28 @@ install(DIRECTORY
         DESTINATION share/${PROJECT_NAME}/data/
         )
 
+install(PROGRAMS
+        script/start_hobot_stereonet_new.sh
+        script/stereonet_live_viewer.py
+        script/record_stereonet_outputs.sh
+        DESTINATION lib/${PROJECT_NAME}
+        )
+
 if(BUILD_TESTING)
-  find_package(ament_cmake_gtest REQUIRED)
-  ament_add_gtest(test_reference_visualization
-    test/test_reference_visualization.cpp
-    src/reference_visualization.cpp
-  )
-  target_include_directories(test_reference_visualization PRIVATE
-    ${PROJECT_SOURCE_DIR}/include
-    ${OpenCV_INCLUDE_DIRS}
-  )
-  target_link_libraries(test_reference_visualization ${OpenCV_LIBRARIES})
+  find_package(ament_cmake_gtest QUIET)
+  if(ament_cmake_gtest_FOUND)
+    ament_add_gtest(test_reference_visualization
+      test/test_reference_visualization.cpp
+      src/reference_visualization.cpp
+    )
+    target_include_directories(test_reference_visualization PRIVATE
+      ${PROJECT_SOURCE_DIR}/include
+      ${OpenCV_INCLUDE_DIRS}
+    )
+    target_link_libraries(test_reference_visualization ${OpenCV_LIBRARIES})
+  else()
+    message(WARNING "ament_cmake_gtest not found, skipping test_reference_visualization")
+  endif()
 endif()
 
 ament_package()        

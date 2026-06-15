@@ -40,13 +40,15 @@ def generate_launch_description():
     stereonet_node = IncludeLaunchDescription(
         PythonLaunchDescriptionSource(
             os.path.join(
-                get_package_share_directory("hobot_stereonet"),
+                get_package_share_directory("hobot_stereonet_new"),
                 "launch/stereonet_model.launch.py",
             )
         ),
         launch_arguments={
             "need_rectify": "false",
             "use_local_image": "true",
+            "save_image_all": "true",
+            "save_image_dir": "./stereonet_images",
             "alpha": "4",
             "postprocess": "v2",
             "log_level": "debug",

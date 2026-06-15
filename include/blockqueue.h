@@ -5,6 +5,7 @@
 #include <mutex>
 #include <deque>
 #include <condition_variable>
+#include <utility>
 #pragma once
 
 template<class T>
@@ -12,7 +13,7 @@ struct blockqueue {
   void put(T &&t) {
     {
       std::lock_guard<std::mutex>lck (mtx);
-      que.emplace_back(t);
+      que.emplace_back(std::move(t));
       cv.notify_one();
     }
   }
@@ -32,7 +33,7 @@ struct blockqueue {
               [&]() {auto sz = que.size();
               //printf("sz:%d\n", sz);
               return sz > 0;})) {
-        t = que.front();
+        t = std::move(que.front());
         que.pop_front();
         return true;
       }
@@ -55,4 +56,3 @@ private:
   std::mutex mtx;
   std::deque<T> que;
 };
-

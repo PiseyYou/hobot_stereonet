@@ -29,35 +29,53 @@ def set_configurable_parameters(parameters):
 def generate_launch_description():
 
     stereo_calib_file_path =  os.path.join(
-        get_package_share_directory('hobot_stereonet'),
+        get_package_share_directory('hobot_stereonet_new'),
         'config',
         'stereo.yaml'
     )
 
     stereonet_model_file_path =  os.path.join(
-        get_package_share_directory('hobot_stereonet'),
+        get_package_share_directory('hobot_stereonet_new'),
         'config',
         'x5baseplus_alldata_woIsaac.bin'
     )
     local_image_path =  os.path.join(
-        get_package_share_directory('hobot_stereonet'),
+        get_package_share_directory('hobot_stereonet_new'),
         'config'
     )
 
     node_params = [
         {'name':'stereo_image_topic', 'default_value':'/image_combine_raw', 'description': 'stereo_image_topic'},
+        {'name':'use_combined_stereo_topic', 'default_value':'False', 'description': 'use_combined_stereo_topic'},
+        {'name':'use_separate_image_topics', 'default_value':'False', 'description': 'use_separate_image_topics'},
+        {'name':'use_compressed_image_topics', 'default_value':'True', 'description': 'use_compressed_image_topics'},
+        {'name':'wait_for_camera_info', 'default_value':'True', 'description': 'wait_for_camera_info'},
+        {'name':'left_image_topic', 'default_value':'/camera_sensors/rotation/sc132gs/left/image_rect', 'description': 'left_image_topic'},
+        {'name':'right_image_topic', 'default_value':'/camera_sensors/rotation/sc132gs/right/image_rect', 'description': 'right_image_topic'},
+        {'name':'left_compressed_image_topic', 'default_value':'/camera_sensors/rotation/sc132gs/left/image_rect/compressed', 'description': 'left_compressed_image_topic'},
+        {'name':'right_compressed_image_topic', 'default_value':'/camera_sensors/rotation/sc132gs/right/image_rect/compressed', 'description': 'right_compressed_image_topic'},
+        {'name':'stereo_pair_time_tolerance_sec', 'default_value':'0.20', 'description': 'stereo_pair_time_tolerance_sec'},
         {'name':'camera_info_topic', 'default_value':'/camera_right_info', 'description': 'camera_info_topic'},
+        {'name':'left_camera_info_topic', 'default_value':'/camera_sensors/rotation/sc132gs/left/camera_info', 'description': 'left_camera_info_topic'},
+        {'name':'right_camera_info_topic', 'default_value':'/camera_sensors/rotation/sc132gs/right/camera_info', 'description': 'right_camera_info_topic'},
         {'name':'camera_cx', 'default_value':'659.710', 'description': 'rectified_camera_cx'},
         {'name':'camera_cy', 'default_value':'360.584', 'description': 'rectified_camera_cy'},
         {'name':'camera_fx', 'default_value':'527.1931', 'description': 'rectified_camera_fx'},
         {'name':'camera_fy', 'default_value':'527.1931', 'description': 'rectified_camera_fy'},
-        {'name':'need_rectify', 'default_value':'True', 'description': 'whether need_rectify or not'},
+        {'name':'camera_info_width', 'default_value':'1280', 'description': 'calibration image width used by camera intrinsics'},
+        {'name':'camera_info_height', 'default_value':'720', 'description': 'calibration image height used by camera intrinsics'},
+        {'name':'disparity_scale', 'default_value':'1.0', 'description': 'scale applied to model disparity before depth conversion'},
+        {'name':'disparity_offset', 'default_value':'0.0', 'description': 'offset applied to model disparity before depth conversion'},
+        {'name':'depth_scale', 'default_value':'1.0', 'description': 'scale applied to computed depth in millimeters'},
+        {'name':'depth_offset_mm', 'default_value':'0.0', 'description': 'offset applied to computed depth in millimeters'},
+        {'name':'need_rectify', 'default_value':'False', 'description': 'whether need_rectify or not'},
         {'name':'need_pcl_filter', 'default_value':'False', 'description': 'whether need_pcl_filter or not'},
         {'name':'base_line', 'default_value':'0.119893', 'description': 'base_line of stereo'},
         {'name':'height_min', 'default_value':'0.03', 'description': 'height_min'},
         {'name':'height_max', 'default_value':'5.0', 'description': 'height_max'},
         {'name':'save_image', 'default_value':'False', 'description': 'save_image'},
         {'name':'save_image_all', 'default_value':'False', 'description': 'save_image_all'},
+        {'name':'save_image_dir', 'default_value':'./stereonet_images', 'description': 'save_image_dir'},
         {'name':'save_freq', 'default_value':'1', 'description': 'save_freq'},
         {'name':'save_image_to_nv12', 'default_value':'False', 'description': 'save_image_to_nv12'},
         {'name':'postprocess', 'default_value':'v2', 'description': 'postprocess'},
@@ -88,10 +106,25 @@ def generate_launch_description():
         {'name':'render_need_filter', 'default_value':'True', 'description': 'render_need_filter'},
         {'name':'render_max_depth', 'default_value':'10000', 'description': 'render_max_depth'},
         {'name':'stereo_node_name', 'default_value':'StereoNetNode', 'description': 'stereo_node_name'},
-        {'name':'depth_need_filter', 'default_value':'True', 'description': 'depth_need_filter'},
+        {'name':'depth_need_filter', 'default_value':'False', 'description': 'depth_need_filter'},
+        {'name':'min_valid_depth_m', 'default_value':'0.35', 'description': 'minimum reliable depth in meters; smaller depth is published as invalid'},
+        {'name':'max_valid_depth_m', 'default_value':'6.0', 'description': 'maximum reliable depth in meters; larger depth is published as invalid'},
+        {'name':'depth_median_filter_size', 'default_value':'3', 'description': 'odd median filter kernel for depth image; set 0 to disable'},
         {'name':'pc_max_depth', 'default_value':'6.0', 'description': 'pc_max_depth'},
         {'name':'uncertainty_th', 'default_value':'-0.09', 'description': 'uncertainty_th'},
     ]
+
+    runtime_ld_library_path = ':'.join([
+        os.environ.get('LD_LIBRARY_PATH', ''),
+        '/usr/hobot/lib',
+        '/usr/hobot/lib/sensor',
+        '/app/lib',
+        '/app/pub/lib',
+        '/middleware/lib',
+        '/middleware/pub/lib',
+        '/system/lib',
+        '/system/usr/lib',
+    ])
 
     launch = declare_configurable_parameters(node_params)
     launch.append(Node(
@@ -100,7 +133,8 @@ def generate_launch_description():
         name=LaunchConfiguration('stereo_node_name'),
         output='screen',
         parameters=[set_configurable_parameters(node_params)],
-        arguments=['--ros-args', '--log-level', LaunchConfiguration('log_level')]
+        arguments=['--ros-args', '--log-level', LaunchConfiguration('log_level')],
+        additional_env={'LD_LIBRARY_PATH': runtime_ld_library_path},
     ))
 
     boost = ExecuteProcess(

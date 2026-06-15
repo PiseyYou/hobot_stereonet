@@ -50,5 +50,19 @@ TEST(ReferenceVisualizationTest, InvalidDepthIsRenderedBlack) {
   EXPECT_EQ(visual.at<cv::Vec3b>(0, 0), cv::Vec3b(0, 0, 0));
 }
 
+TEST(ReferenceVisualizationTest, ComposeReferenceLayoutReturnsThreeByThreeImage) {
+  cv::Mat image(4, 6, CV_8UC3, cv::Scalar(32, 64, 96));
+  cv::Mat depth(4, 6, CV_16UC1, cv::Scalar(1000));
+
+  const cv::Mat visual = compose_reference_layout(image, depth,
+                                                  450.0F, 450.0F,
+                                                  3.0F, 2.0F,
+                                                  6.0F, -1.0F, 1.0F);
+
+  ASSERT_EQ(visual.type(), CV_8UC3);
+  EXPECT_EQ(visual.cols, image.cols * 3);
+  EXPECT_EQ(visual.rows, image.rows * 3);
+}
+
 }  // namespace
 }  // namespace stereonet::reference_visualization

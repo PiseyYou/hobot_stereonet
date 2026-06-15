@@ -28,6 +28,8 @@
 
 #include "image_conversion.h"
 
+#include <array>
+
 namespace stereonet {
 
 class StereoNetNode : public rclcpp::Node {
@@ -42,7 +44,10 @@ class StereoNetNode : public rclcpp::Node {
     cv::Mat image;
     sub_image_type image_type;
     std_msgs::msg::Header header;
-    int origin_width, origin_height;
+    int origin_width = 0;
+    int origin_height = 0;
+    cv::Rect model_roi;
+    bool model_roi_is_crop = false;
   };
 
   struct inference_data_t {
@@ -134,6 +139,12 @@ class StereoNetNode : public rclcpp::Node {
   int stop();
 
   void stereo_image_cb(const sensor_msgs::msg::Image::SharedPtr img);
+  void left_image_cb(const sensor_msgs::msg::Image::ConstSharedPtr &img);
+  void right_image_cb(const sensor_msgs::msg::Image::ConstSharedPtr &img);
+  void left_compressed_image_cb(
+      const sensor_msgs::msg::CompressedImage::ConstSharedPtr &img);
+  void right_compressed_image_cb(
+      const sensor_msgs::msg::CompressedImage::ConstSharedPtr &img);
   void inference_by_usb_camera();
   void inference_by_image();
 
@@ -154,6 +165,9 @@ class StereoNetNode : public rclcpp::Node {
   blockqueue<inference_data_t> inference_que_;
 
   rclcpp::Subscription<sensor_msgs::msg::Image>::SharedPtr stereo_image_sub_;
+  rclcpp::Subscription<sensor_msgs::msg::Image>::SharedPtr left_image_sub_, right_image_sub_;
+  rclcpp::Subscription<sensor_msgs::msg::CompressedImage>::SharedPtr
+      left_compressed_image_sub_, right_compressed_image_sub_;
 
   rclcpp::Publisher<sensor_msgs::msg::Image>::SharedPtr depth_image_pub_, visual_image_pub_;
   rclcpp::Publisher<sensor_msgs::msg::PointCloud2>::SharedPtr pointcloud2_pub_;
@@ -168,6 +182,7 @@ class StereoNetNode : public rclcpp::Node {
 
   std::mutex mtx_;
   bool save_image_all_;
+  std::string save_image_dir_ = "./stereonet_images";
   bool save_image_to_nv12_;
   bool directory_created_ = false;
   int save_cnt_ = 0;
@@ -178,19 +193,52 @@ class StereoNetNode : public rclcpp::Node {
   int depth_w_, depth_h_;
   int model_input_w_, model_input_h_;
   float camera_cx, camera_cy, camera_fx, camera_fy, base_line;
+  int camera_info_width_ = 0;
+  int camera_info_height_ = 0;
   bool need_rectify_, need_pcl_filter_;
 
   int origin_image_width_, origin_image_height_;
   float height_min_, height_max_;
   std::string stereonet_model_file_path_,
       stereo_image_topic_,
+      left_image_topic_,
+      right_image_topic_,
+      left_compressed_image_topic_,
+      right_compressed_image_topic_,
       local_image_path_,
       stereo_calib_file_path_,
-      camera_info_topic_;
+      camera_info_topic_,
+      left_camera_info_topic_,
+      right_camera_info_topic_;
+  bool use_combined_stereo_topic_ = false;
+  bool use_separate_image_topics_ = false;
+  bool use_compressed_image_topics_ = true;
+  bool wait_for_camera_info_ = true;
+  double stereo_pair_time_tolerance_sec_ = 0.20;
+  float disparity_scale_ = 1.0F;
+  float disparity_offset_ = 0.0F;
+  float depth_scale_ = 1.0F;
+  float depth_offset_mm_ = 0.0F;
   int stereo_combine_mode_ = 1;
   float leaf_size_, stdv_;
   int KMean_;
   void convert_depth(pub_data_t &pub_raw_data);
+  void get_scaled_intrinsics(int src_width, int src_height,
+                             const cv::Rect &src_roi,
+                             bool src_roi_is_crop,
+                             int dst_width, int dst_height,
+                             float &scaled_cx, float &scaled_cy,
+                             float &scaled_fx, float &scaled_fy) const;
+  bool decode_image_msg(const sensor_msgs::msg::Image &msg,
+                        cv::Mat &bgr_image) const;
+  bool decode_compressed_image_msg(const sensor_msgs::msg::CompressedImage &msg,
+                                   cv::Mat &bgr_image) const;
+  bool enqueue_stereo_pair(const sensor_msgs::msg::Image &left_msg,
+                           const sensor_msgs::msg::Image &right_msg);
+  bool enqueue_stereo_pair(const sensor_msgs::msg::CompressedImage &left_msg,
+                           const sensor_msgs::msg::CompressedImage &right_msg);
+  void try_enqueue_separate_stereo_pair();
+  void try_enqueue_compressed_stereo_pair();
 
   std::string rectified_image_topic_ = "~/rectified_image";
   std::string rectified_right_image_topic_ = "~/rectified_right_image";
@@ -209,7 +257,10 @@ class StereoNetNode : public rclcpp::Node {
   bool render_need_filter_ = true;
   uint16_t render_max_depth_ = 10000;
 
-  bool depth_need_filter_ = true;
+  bool depth_need_filter_ = false;
+  float min_valid_depth_m_ = 0.35F;
+  float max_valid_depth_m_ = 6.0F;
+  int depth_median_filter_size_ = 3;
   float pc_max_depth_ = 6.0;
 
   float uncertainty_th_ = -0.09;
@@ -238,14 +289,38 @@ class StereoNetNode : public rclcpp::Node {
   rclcpp::Subscription<sensor_msgs::msg::CompressedImage>::SharedPtr compare_left_sub_;
 
   rclcpp::Subscription<sensor_msgs::msg::CameraInfo>::SharedPtr camera_info_sub_;
+  rclcpp::Subscription<sensor_msgs::msg::CameraInfo>::SharedPtr
+      left_camera_info_sub_, right_camera_info_sub_;
   
   void d_callback(const sensor_msgs::msg::CompressedImage::ConstSharedPtr& msg);
   void c_callback(const sensor_msgs::msg::CompressedImage::ConstSharedPtr& msg);
   void camera_info_cb(const sensor_msgs::msg::CameraInfo::ConstSharedPtr &camera_info_msg);
+  void left_camera_info_cb(const sensor_msgs::msg::CameraInfo::ConstSharedPtr &camera_info_msg);
+  void right_camera_info_cb(const sensor_msgs::msg::CameraInfo::ConstSharedPtr &camera_info_msg);
+  void update_stereo_camera_info();
 
   cv::Mat compare_visual_;
   std::mutex compare_visual_mtx_;
   bool depth_compare = false;
+
+  std::mutex stereo_pair_mtx_;
+  sensor_msgs::msg::Image::ConstSharedPtr last_left_image_;
+  sensor_msgs::msg::Image::ConstSharedPtr last_right_image_;
+  sensor_msgs::msg::CompressedImage::ConstSharedPtr last_left_compressed_image_;
+  sensor_msgs::msg::CompressedImage::ConstSharedPtr last_right_compressed_image_;
+  bool new_left_image_ = false;
+  bool new_right_image_ = false;
+  bool new_left_compressed_image_ = false;
+  bool new_right_compressed_image_ = false;
+  std::array<double, 12> left_camera_projection_{};
+  std::array<double, 12> right_camera_projection_{};
+  int left_camera_info_width_ = 0;
+  int left_camera_info_height_ = 0;
+  int right_camera_info_width_ = 0;
+  int right_camera_info_height_ = 0;
+  bool camera_info_received_ = false;
+  bool left_camera_info_received_ = false;
+  bool right_camera_info_received_ = false;
 
  private:
   cv::Mat userColor_;

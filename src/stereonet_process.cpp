@@ -7,9 +7,54 @@
 #include <cassert>
 #include <vector>
 #include <iostream>
+#include <mutex>
 #include "stereonet_process.h"
 #include "image_conversion.h"
 
+
+namespace {
+
+void log_perf_summary(double infer_ms, double postprocess_ms) {
+  struct PerfStats {
+    std::mutex mutex;
+    std::chrono::steady_clock::time_point last_log =
+        std::chrono::steady_clock::now();
+    int count = 0;
+    double infer_sum = 0.0;
+    double infer_max = 0.0;
+    double postprocess_sum = 0.0;
+    double postprocess_max = 0.0;
+  };
+
+  static PerfStats stats;
+  std::lock_guard<std::mutex> lock(stats.mutex);
+  stats.count++;
+  stats.infer_sum += infer_ms;
+  stats.infer_max = std::max(stats.infer_max, infer_ms);
+  stats.postprocess_sum += postprocess_ms;
+  stats.postprocess_max = std::max(stats.postprocess_max, postprocess_ms);
+
+  const auto now = std::chrono::steady_clock::now();
+  if (now - stats.last_log < std::chrono::seconds(1)) {
+    return;
+  }
+
+  RCLCPP_INFO(rclcpp::get_logger("StereonetProcess"),
+              "stereonet perf avg/max over %d frames: infer %.2f/%.2f ms, postprocess %.2f/%.2f ms",
+              stats.count,
+              stats.infer_sum / static_cast<double>(stats.count),
+              stats.infer_max,
+              stats.postprocess_sum / static_cast<double>(stats.count),
+              stats.postprocess_max);
+  stats.last_log = now;
+  stats.count = 0;
+  stats.infer_sum = 0.0;
+  stats.infer_max = 0.0;
+  stats.postprocess_sum = 0.0;
+  stats.postprocess_max = 0.0;
+}
+
+}  // namespace
 
 static std::string tensor_type_to_str(int32_t tensor_type)
 {
@@ -620,7 +665,11 @@ int postprocess_v2(std::vector<hbDNNTensor> &tensors,
   int w_dim = disp_shape[3];
 
   // calc disp
-  Eigen::MatrixXf result = Eigen::MatrixXf::Zero(h_dim, w_dim);
+  thread_local Eigen::MatrixXf result;
+  if (result.rows() != h_dim || result.cols() != w_dim) {
+    result.resize(h_dim, w_dim);
+  }
+  result.setZero();
   if (tensors[0].properties.tensorType == HB_DNN_TENSOR_TYPE_F32
   && tensors[1].properties.tensorType == HB_DNN_TENSOR_TYPE_F32) {
     // get tensor info
@@ -636,10 +685,6 @@ int postprocess_v2(std::vector<hbDNNTensor> &tensors,
           Eigen::Dynamic, Eigen::Dynamic>> matrix_spx(spx + i * h_dim * w_dim, h_dim, w_dim);
       result.noalias() += matrix_disp.cwiseProduct(matrix_spx);
     }
-
-    // write the result to the points
-    points.resize(h_dim * w_dim, 0.f);
-    Eigen::Map<Eigen::MatrixXf>(points.data(), h_dim, w_dim).noalias() = result;
   } else if (tensors[0].properties.tensorType == HB_DNN_TENSOR_TYPE_F32
   && tensors[1].properties.tensorType == HB_DNN_TENSOR_TYPE_S16) {
     // get tensor info
@@ -1082,9 +1127,6 @@ int StereonetProcess::stereonet_inference(
   int idle_tensor_id = -1;
   hbDNNTaskHandle_t task_handle = nullptr;
   cv::Mat left_img_nv12, right_img_nv12;
-  int width = left_img.cols;
-  int height = right_img.rows;
-  bool flag = false;
   //std::cout << "Debug: " << "File: " << __FILE__  << " | Function: " << __FUNCTION__<< " | Line: " << __LINE__ << std::endl;
   //std::cout << "图像宽度: " << width << std::endl;
   //std::cout << "图像高度: " << height << std::endl;
@@ -1098,8 +1140,12 @@ int StereonetProcess::stereonet_inference(
     // std::cout << "Debug: " << "File: " << __FILE__  << " | Function: " << __FUNCTION__<< " | Line: " << __LINE__ << std::endl;
   } else {
     ScopeProcessTime t("bgr_to_nv12");
-    image_conversion::bgr_to_nv12(left_img, left_img_nv12);
-    image_conversion::bgr_to_nv12(right_img, right_img_nv12);
+    thread_local cv::Mat left_img_nv12_buffer;
+    thread_local cv::Mat right_img_nv12_buffer;
+    image_conversion::bgr_to_nv12(left_img, left_img_nv12_buffer);
+    image_conversion::bgr_to_nv12(right_img, right_img_nv12_buffer);
+    left_img_nv12 = left_img_nv12_buffer;
+    right_img_nv12 = right_img_nv12_buffer;
     // std::cout << "Debug: " << "File: " << __FILE__  << " | Function: " << __FUNCTION__<< " | Line: " << __LINE__ << std::endl;
   }
   // std::cout << "Debug: " << "File: " << __FILE__  << " | Function: " << __FUNCTION__<< " | Line: " << __LINE__ << std::endl;
@@ -1138,9 +1184,7 @@ int StereonetProcess::stereonet_inference(
         hbDNNGetInputTensorProperties(&input.properties, dnn_handle_, 0),
         "hbDNNGetInputTensorProperties failed");
     if (input.properties.alignedShape.dimensionSize[0] == 2) {
-      std::cout << "Debug: " << "File: " << __FILE__  << " | Function: " << __FUNCTION__<< " | Line: " << __LINE__ << std::endl;
       mat2tensor_integrate(left_img_nv12, right_img_nv12, input_tensors_[idle_tensor_id].data());
-      flag = true;
       //std::cout << "Debug: " << "File: " << __FILE__  << " | Function: " << __FUNCTION__<< " | Line: " << __LINE__ << std::endl;
       hbSysFlushMem(&TENSOR_SYSMEM(input_tensors_[idle_tensor_id][0], 0), HB_SYS_MEM_CACHE_CLEAN);
       //std::cout << "Debug: " << "File: " << __FILE__  << " | Function: " << __FUNCTION__<< " | Line: " << __LINE__ << std::endl;
@@ -1188,7 +1232,7 @@ int StereonetProcess::stereonet_inference(
   }
   auto end = std::chrono::high_resolution_clock::now();
   std::chrono::duration<double, std::milli> duration = end - start;  
-  std::cout << "infer cost " << duration.count() << " ms" << std::endl;
+  const double infer_cost_ms = duration.count();
   // std::cout << "Debug: " << "File: " << __FILE__  << " | Function: " << __FUNCTION__<< " | Line: " << __LINE__ << std::endl;
   for (int32_t i = 0; i < output_count_; i++) {
     hbSysFlushMem(&(TENSOR_SYSMEM(output_tensors_[idle_tensor_id][i], 0)),
@@ -1221,7 +1265,7 @@ int StereonetProcess::stereonet_inference(
   }
   end = std::chrono::high_resolution_clock::now();
   duration = end - start;  
-  std::cout << "postprocess cost " << duration.count() << " ms" << std::endl;
+  log_perf_summary(infer_cost_ms, duration.count());
   return StereonetErrorCode::OK;
 }
 

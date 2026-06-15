@@ -3,7 +3,11 @@
 //
 #include <algorithm>
 #include <arm_neon.h>
+#include <cmath>
 #include <dirent.h>
+#include <filesystem>
+#include <limits>
+#include <utility>
 #include <rclcpp_components/register_node_macro.hpp>
 #include "reference_visualization.h"
 #include "stereonet_component.h"
@@ -11,6 +15,16 @@
 
 
 namespace stereonet {
+namespace fs = std::filesystem;
+
+namespace {
+
+double stamp_to_seconds(const builtin_interfaces::msg::Time &stamp) {
+  return static_cast<double>(stamp.sec) +
+         static_cast<double>(stamp.nanosec) * 1e-9;
+}
+
+}  // namespace
 
 void StereoNetNode::save_mat_to_bin(const cv::Mat &mat, const std::string &filename)
 {
@@ -39,12 +53,21 @@ void StereoNetNode::save_mat_to_bin(const cv::Mat &mat, const std::string &filen
 int StereoNetNode::inference(inference_data_t &inference_data,
                              std::vector<float> &points) {
   bool is_nv12;
- // cv::Mat resized_left_img, resized_right_img;
   cv::Mat &left_img = inference_data.left_sub_img.image;
   cv::Mat &right_img = inference_data.right_sub_img.image;
+  inference_data.left_sub_img.origin_height = left_img.rows;
+  inference_data.left_sub_img.origin_width = left_img.cols;
+  inference_data.right_sub_img.origin_height = right_img.rows;
+  inference_data.right_sub_img.origin_width = right_img.cols;
+  inference_data.left_sub_img.model_roi = cv::Rect(0, 0, left_img.cols, left_img.rows);
+  inference_data.left_sub_img.model_roi_is_crop = false;
+  inference_data.right_sub_img.model_roi = cv::Rect(0, 0, right_img.cols, right_img.rows);
+  inference_data.right_sub_img.model_roi_is_crop = false;
   //std::cout << "Debug: " << "File: " << __FILE__  << " | Function: " << __FUNCTION__<< " | Line: " << __LINE__ << std::endl;
   //std::cout << "width: " << left_img.cols << " height: " << left_img.rows << std::endl;
   is_nv12 = inference_data.left_sub_img.image_type == sub_image_type::NV12;
+  cv::Mat model_left_img = left_img;
+  cv::Mat model_right_img = right_img;
   if (is_nv12) {
     if (left_img.rows * 2 / 3 != model_input_h_ || left_img.cols != model_input_w_
         || right_img.rows * 2 / 3 != model_input_h_ || right_img.cols != model_input_w_) {
@@ -54,26 +77,23 @@ int StereoNetNode::inference(inference_data_t &inference_data,
                    model_input_w_, model_input_h_);
       return -1;
     }
-    //  resized_left_img = left_img;
-    //  resized_right_img = right_img;
   } else {
-    if (left_img.rows != model_input_h_ || left_img.cols != model_input_w_) {
-      // RCLCPP_INFO(this->get_logger(), "\033[31m=> resize img [%d, %d] to [%d, %d]\033[0m", left_img.cols, left_img.rows, model_input_w_, model_input_h_);
-      cv::resize(left_img, left_img, cv::Size(model_input_w_, model_input_h_));
-      cv::resize(right_img, right_img, cv::Size(model_input_w_, model_input_h_));
-    } else {
-      //  resized_left_img = left_img;
-      //  resized_right_img = right_img;
+    if (left_img.rows != model_input_h_ || left_img.cols != model_input_w_ ||
+        right_img.rows != model_input_h_ || right_img.cols != model_input_w_) {
+      thread_local cv::Mat resized_left_img;
+      thread_local cv::Mat resized_right_img;
+      cv::resize(left_img, resized_left_img,
+                 cv::Size(model_input_w_, model_input_h_));
+      cv::resize(right_img, resized_right_img,
+                 cv::Size(model_input_w_, model_input_h_));
+      model_left_img = resized_left_img;
+      model_right_img = resized_right_img;
     }
   }
 
-  inference_data.left_sub_img.origin_height = left_img.rows;
-  inference_data.left_sub_img.origin_width = left_img.cols;
-  inference_data.right_sub_img.origin_height = right_img.rows;
-  inference_data.right_sub_img.origin_width = right_img.cols;
   //std::cout << "Debug: " << "File: " << __FILE__  << " | Function: " << __FUNCTION__<< " | Line: " << __LINE__ << std::endl;
   //std::cout << "width: " << left_img.cols << " height: " << left_img.rows << std::endl;
-  return stereonet_process_->stereonet_inference(left_img, right_img,
+  return stereonet_process_->stereonet_inference(model_left_img, model_right_img,
                                                  is_nv12, points);
 }
 
@@ -106,9 +126,6 @@ int StereoNetNode::pub_visual_image(pub_data_t &pub_raw_data) {
     bgr_image = image;
   }
 
-  cv::Mat visual_img(bgr_image.rows * 2, bgr_image.cols, CV_8UC3);
-  bgr_image.copyTo(visual_img(cv::Rect(0, 0, bgr_image.cols, bgr_image.rows)));
-
   cv::Mat disp_mat;
   if (pub_raw_data.image_size_points.size() ==
       static_cast<size_t>(bgr_image.rows * bgr_image.cols)) {
@@ -119,27 +136,27 @@ int StereoNetNode::pub_visual_image(pub_data_t &pub_raw_data) {
                        const_cast<float *>(points.data()));
   }
 
-  cv::Mat depth_for_visual = depth_img.empty() ? pub_raw_data.depth_img : depth_img;
-  if (!depth_for_visual.empty() && depth_for_visual.size() != bgr_image.size()) {
-    cv::resize(depth_for_visual, depth_for_visual, bgr_image.size(), 0, 0, cv::INTER_NEAREST);
-  }
+  cv::Mat depth_for_visual = pub_raw_data.depth_img.empty()
+                                 ? depth_img
+                                 : pub_raw_data.depth_img;
+  cv::Mat visual_img(bgr_image.rows * 2, bgr_image.cols, CV_8UC3);
+  bgr_image.copyTo(visual_img(cv::Rect(0, 0, bgr_image.cols, bgr_image.rows)));
 
-  cv::Mat bottom_panel = reference_visualization::visualize_depth(depth_for_visual, bgr_image.size());
-  bottom_panel.copyTo(visual_img(cv::Rect(0, bgr_image.rows, bgr_image.cols, bgr_image.rows)));
+  cv::Mat bottom_panel =
+      reference_visualization::visualize_depth(depth_for_visual, bgr_image.size());
+  if (bottom_panel.empty()) {
+    bottom_panel = cv::Mat(bgr_image.size(), CV_8UC3, cv::Scalar(0, 0, 0));
+  }
+  bottom_panel.copyTo(visual_img(cv::Rect(0, bgr_image.rows,
+                                          bgr_image.cols, bgr_image.rows)));
 
   cv::Mat top_roi = visual_img(cv::Rect(0, 0, bgr_image.cols, bgr_image.rows));
-  cv::Mat bottom_roi = visual_img(cv::Rect(0, bgr_image.rows, bgr_image.cols, bgr_image.rows));
+  cv::Mat bottom_roi = visual_img(cv::Rect(0, bgr_image.rows,
+                                           bgr_image.cols, bgr_image.rows));
   reference_visualization::draw_depth_grid(top_roi, depth_for_visual);
   reference_visualization::draw_depth_grid(bottom_roi, depth_for_visual);
 
   if (depth_compare) {
-    cv::putText(visual_img, "camera", cv::Point2i(3, 38),
-                cv::FONT_HERSHEY_SIMPLEX, 0.5,
-                cv::Scalar(0, 255, 0), 2);
-
-    cv::putText(visual_img, "AI-depth", cv::Point2i(3, bgr_image.rows + 38),
-                cv::FONT_HERSHEY_SIMPLEX, 0.5,
-                cv::Scalar(0, 255, 0), 2);
     {
       std::lock_guard<std::mutex> lck(compare_visual_mtx_);
 
@@ -170,7 +187,9 @@ int StereoNetNode::pub_visual_image(pub_data_t &pub_raw_data) {
     std::unique_lock<std::mutex> lock(mtx_);
     if (!directory_created_) {
       directory_created_ = true;
-      system("mkdir -p ./stereonet_images");
+      fs::create_directories(save_image_dir_);
+      RCLCPP_WARN_STREAM(this->get_logger(),
+                         "=> save image dir: " << fs::absolute(save_image_dir_).string());
     }
 
     if (save_cnt_ == 0)
@@ -178,15 +197,18 @@ int StereoNetNode::pub_visual_image(pub_data_t &pub_raw_data) {
       std::stringstream ss;
       ss << "[fx, fy, cx, cy, baseline] = [" << camera_fx << ", "<< camera_fy << ", "<< camera_cx << ", "<< camera_cy << ", " << base_line * 1000 << "]" << std::endl;
       std::string result = ss.str();
-      std::ofstream outFile("./stereonet_images/calib_param.txt");
+      const std::string calib_path = save_image_dir_ + "/calib_param.txt";
+      std::ofstream outFile(calib_path);
       if (outFile.is_open()) {
         outFile << result;
         outFile.close();
-        RCLCPP_WARN_STREAM(this->get_logger(), "=> calib param save to: ./stereonet_images/calib_param.txt");
+        RCLCPP_WARN_STREAM(this->get_logger(), "=> calib param save to: " << calib_path);
+      } else {
+        RCLCPP_ERROR_STREAM(this->get_logger(), "=> failed to open calib path: " << calib_path);
       }
     }
 
-    if ((save_cnt_ - 1) % save_freq_ == 0)
+    if (save_freq_ <= 1 || save_cnt_ % save_freq_ == 0)
     {
       const cv::Mat &left_image = pub_raw_data.left_sub_img.image;
       const cv::Mat &right_image = pub_raw_data.right_sub_img.image;
@@ -205,15 +227,20 @@ int StereoNetNode::pub_visual_image(pub_data_t &pub_raw_data) {
       // std::memcpy(disp_img.data, points.data(), points.size() * sizeof(float));
       std::stringstream ss;
       ss << std::setw(6) << std::setfill('0') << save_cnt_;
-      std::string disp_path = "./stereonet_images/disp" + ss.str() + ".pfm";
-      std::string depth_path = "./stereonet_images/depth" + ss.str() + ".png";
-      std::string visual_path = "./stereonet_images/visual" + ss.str() + ".png";
-      if (!disp_mat.empty()) {
-        cv::imwrite(disp_path, disp_mat);
+      std::string disp_path = save_image_dir_ + "/disp" + ss.str() + ".pfm";
+      std::string depth_path = save_image_dir_ + "/depth" + ss.str() + ".png";
+      std::string visual_path = save_image_dir_ + "/visual" + ss.str() + ".png";
+      if (!disp_mat.empty() && !cv::imwrite(disp_path, disp_mat)) {
+        RCLCPP_ERROR_STREAM(this->get_logger(), "=> failed to save: " << disp_path);
       }
-      cv::imwrite(depth_path, depth_img);
-      cv::imwrite(visual_path, visual_img);
-      RCLCPP_WARN_STREAM(this->get_logger(), "=> save to: " << disp_path);
+      if (!depth_img.empty() && !cv::imwrite(depth_path, depth_img)) {
+        RCLCPP_ERROR_STREAM(this->get_logger(), "=> failed to save: " << depth_path);
+      }
+      if (!cv::imwrite(visual_path, visual_img)) {
+        RCLCPP_ERROR_STREAM(this->get_logger(), "=> failed to save: " << visual_path);
+      } else {
+        RCLCPP_WARN_STREAM(this->get_logger(), "=> visual save to: " << visual_path);
+      }
     }
 
     save_cnt_++;
@@ -283,7 +310,7 @@ int StereoNetNode::pub_rectified_image(const pub_data_t &pub_raw_data) {
     } else {
       pub_img_msg.encoding = "nv12";
       pub_img_msg.step = width;
-      if (pub_raw_data.left_sub_img.image_type == sub_image_type::NV12) {
+      if (pub_raw_data.right_sub_img.image_type == sub_image_type::NV12) {
         nv12_data_ptr = image.ptr<uint8_t>();
       } else {
         nv12_image = cv::Mat(height * 3 / 2, width, CV_8UC1);
@@ -346,14 +373,46 @@ int StereoNetNode::pub_pointcloud2(const pub_data_t &pub_raw_data) {
           point_cloud_msg.height);
 
   float *pcd_data_ptr = reinterpret_cast<float *>(point_cloud_msg.data.data());
+  cv::Mat pointcloud_bgr_image;
+  if (pub_raw_data.left_sub_img.image_type == sub_image_type::NV12) {
+    cv::cvtColor(image, pointcloud_bgr_image, cv::COLOR_YUV2BGR_NV12);
+  } else {
+    pointcloud_bgr_image = image;
+  }
+  if (!pointcloud_bgr_image.empty() &&
+      (pointcloud_bgr_image.cols != depth_w_ || pointcloud_bgr_image.rows != depth_h_)) {
+    if (pub_raw_data.left_sub_img.model_roi_is_crop) {
+      const cv::Rect roi = pub_raw_data.left_sub_img.model_roi &
+                           cv::Rect(0, 0, pointcloud_bgr_image.cols,
+                                    pointcloud_bgr_image.rows);
+      if (roi.size() == cv::Size(depth_w_, depth_h_)) {
+        pointcloud_bgr_image = pointcloud_bgr_image(roi).clone();
+      }
+    } else {
+      cv::resize(pointcloud_bgr_image, pointcloud_bgr_image,
+                 cv::Size(depth_w_, depth_h_), 0, 0, cv::INTER_LINEAR);
+    }
+  }
+
+  float model_cx = camera_cx;
+  float model_cy = camera_cy;
+  float model_fx = camera_fx;
+  float model_fy = camera_fy;
+  get_scaled_intrinsics(pub_raw_data.left_sub_img.origin_width,
+                        pub_raw_data.left_sub_img.origin_height,
+                        pub_raw_data.left_sub_img.model_roi,
+                        pub_raw_data.left_sub_img.model_roi_is_crop,
+                        depth_w_, depth_h_,
+                        model_cx, model_cy, model_fx, model_fy);
+
   float fy;
   for (int y = 0; y < depth_h_; y += 2) {
-    fy = (camera_cy  - y) / camera_fy;
+    fy = (model_cy  - y) / model_fy;
     for (int x = 0; x < depth_w_; x += 2) {
       float depth = depth_ptr[y * depth_w_ + x] / 1000.0f;
-      if (depth > pc_max_depth_) continue;
+      if (depth <= 0.0F || depth > pc_max_depth_) continue;
       //if (depth < height_min_ || depth > height_max_) continue;
-      float X = (camera_cx - x) / camera_fx * depth;
+      float X = (model_cx - x) / model_fx * depth;
       float Y = fy * depth;
       if (Y < height_min_ || Y > height_max_) {
         continue;
@@ -361,7 +420,9 @@ int StereoNetNode::pub_pointcloud2(const pub_data_t &pub_raw_data) {
       *pcd_data_ptr++ = depth;
       *pcd_data_ptr++ = X;
       *pcd_data_ptr++ = Y;
-      cv::Vec3b pixel = image.at<cv::Vec3b>(y, x);
+      cv::Vec3b pixel = pointcloud_bgr_image.empty()
+                            ? cv::Vec3b(0, 0, 0)
+                            : pointcloud_bgr_image.at<cv::Vec3b>(y, x);
       *(uint32_t *)pcd_data_ptr++ = (pixel[2] << 16) | (pixel[1] << 8) | (pixel[0] << 0);
       point_size++;
     }
@@ -487,16 +548,22 @@ void StereoNetNode::save_images_with_nv12(cv::Mat &left_img, cv::Mat &right_img,
   std::stringstream iss;
   iss << std::setw(6) << std::setfill('0') << save_cnt_;
   auto image_seq = iss.str();
-  cv::imwrite("./stereonet_images/left" + image_seq + "." + image_format, left_img);
-  cv::imwrite("./stereonet_images/right" + image_seq + "." + image_format, right_img);
+  const std::string left_path = save_image_dir_ + "/left" + image_seq + "." + image_format;
+  const std::string right_path = save_image_dir_ + "/right" + image_seq + "." + image_format;
+  if (!cv::imwrite(left_path, left_img)) {
+    RCLCPP_ERROR_STREAM(this->get_logger(), "=> failed to save: " << left_path);
+  }
+  if (!cv::imwrite(right_path, right_img)) {
+    RCLCPP_ERROR_STREAM(this->get_logger(), "=> failed to save: " << right_path);
+  }
 
   if (save_image_to_nv12_)
   {
     cv::Mat left_img_nv12, right_img_nv12;
     image_conversion::bgr_to_nv12(left_img, left_img_nv12);
     image_conversion::bgr_to_nv12(right_img, right_img_nv12);
-    save_mat_to_bin(left_img_nv12, "./stereonet_images/left" + image_seq + ".nv12");
-    save_mat_to_bin(right_img_nv12, "./stereonet_images/right" + image_seq + ".nv12");
+    save_mat_to_bin(left_img_nv12, save_image_dir_ + "/left" + image_seq + ".nv12");
+    save_mat_to_bin(right_img_nv12, save_image_dir_ + "/right" + image_seq + ".nv12");
   }
 }
 
@@ -587,13 +654,303 @@ void StereoNetNode::stereo_image_cb(const sensor_msgs::msg::Image::SharedPtr img
   inference_que_.put(inference_data);
 }
 
+bool StereoNetNode::decode_image_msg(const sensor_msgs::msg::Image &msg,
+                                     cv::Mat &bgr_image) const {
+  const std::string &encoding = msg.encoding;
+  if (encoding == "nv12" || encoding == "NV12") {
+    if (msg.data.size() < static_cast<size_t>(msg.width * msg.height * 3 / 2)) {
+      RCLCPP_ERROR(this->get_logger(),
+                   "invalid NV12 image data size: %zu, width: %u, height: %u",
+                   msg.data.size(), msg.width, msg.height);
+      return false;
+    }
+    bgr_image = cv::Mat(msg.height, msg.width, CV_8UC3);
+    image_conversion::nv12_to_bgr24_neon(
+        const_cast<uint8_t *>(msg.data.data()), bgr_image.data,
+        msg.width, msg.height);
+    return true;
+  }
+
+  if (encoding == "bgr8" || encoding == "BGR8") {
+    bgr_image = cv::Mat(msg.height, msg.width, CV_8UC3,
+                        const_cast<uint8_t *>(msg.data.data()), msg.step).clone();
+    return !bgr_image.empty();
+  }
+
+  if (encoding == "rgb8" || encoding == "RGB8") {
+    cv::Mat rgb_image(msg.height, msg.width, CV_8UC3,
+                      const_cast<uint8_t *>(msg.data.data()), msg.step);
+    cv::cvtColor(rgb_image, bgr_image, cv::COLOR_RGB2BGR);
+    return !bgr_image.empty();
+  }
+
+  if (encoding == "mono8" || encoding == "MONO8") {
+    cv::Mat mono_image(msg.height, msg.width, CV_8UC1,
+                       const_cast<uint8_t *>(msg.data.data()), msg.step);
+    cv::cvtColor(mono_image, bgr_image, cv::COLOR_GRAY2BGR);
+    return !bgr_image.empty();
+  }
+
+  try {
+    bgr_image = cv_bridge::toCvCopy(
+        std::make_shared<sensor_msgs::msg::Image>(msg), "bgr8")->image;
+    return !bgr_image.empty();
+  } catch (const cv_bridge::Exception &e) {
+    RCLCPP_ERROR(this->get_logger(), "failed to decode image encoding [%s]: %s",
+                 encoding.c_str(), e.what());
+    return false;
+  }
+}
+
+bool StereoNetNode::decode_compressed_image_msg(
+    const sensor_msgs::msg::CompressedImage &msg, cv::Mat &bgr_image) const {
+  if (msg.data.empty()) {
+    RCLCPP_WARN(this->get_logger(), "skip compressed image: data is empty");
+    return false;
+  }
+
+  cv::Mat compressed_data(
+      1, static_cast<int>(msg.data.size()), CV_8UC1,
+      const_cast<uint8_t *>(msg.data.data()));
+  bgr_image = cv::imdecode(compressed_data, cv::IMREAD_COLOR);
+  if (bgr_image.empty()) {
+    RCLCPP_ERROR(this->get_logger(),
+                 "failed to decode compressed image, format: %s, size: %zu",
+                 msg.format.c_str(), msg.data.size());
+    return false;
+  }
+
+  return true;
+}
+
+bool StereoNetNode::enqueue_stereo_pair(const sensor_msgs::msg::Image &left_msg,
+                                        const sensor_msgs::msg::Image &right_msg) {
+  if (wait_for_camera_info_ && !camera_info_received_ &&
+      !(left_camera_info_received_ && right_camera_info_received_)) {
+    RCLCPP_WARN_THROTTLE(this->get_logger(), *this->get_clock(), 2000,
+                         "waiting for CameraInfo before stereo inference");
+    return false;
+  }
+
+  cv::Mat left_img, right_img;
+  if (!decode_image_msg(left_msg, left_img) || !decode_image_msg(right_msg, right_img)) {
+    return false;
+  }
+  if (left_img.empty() || right_img.empty()) {
+    RCLCPP_WARN(this->get_logger(), "skip stereo pair: decoded image is empty");
+    return false;
+  }
+  if (left_img.size() != right_img.size()) {
+    RCLCPP_WARN_THROTTLE(this->get_logger(), *this->get_clock(), 2000,
+                         "left/right image size mismatch, resize right from [%d, %d] to [%d, %d]",
+                         right_img.cols, right_img.rows, left_img.cols, left_img.rows);
+    cv::resize(right_img, right_img, left_img.size(), 0, 0, cv::INTER_LINEAR);
+  }
+
+  sub_image left_sub_img, right_sub_img;
+  left_sub_img.image_type = sub_image_type::BGR;
+  right_sub_img.image_type = sub_image_type::BGR;
+  left_sub_img.image = left_img;
+  right_sub_img.image = right_img;
+  left_sub_img.header = left_msg.header;
+  right_sub_img.header = right_msg.header;
+  left_sub_img.origin_height = left_sub_img.image.rows;
+  left_sub_img.origin_width = left_sub_img.image.cols;
+  right_sub_img.origin_height = right_sub_img.image.rows;
+  right_sub_img.origin_width = right_sub_img.image.cols;
+
+  if (inference_que_.size() > 5) {
+    RCLCPP_WARN_THROTTLE(this->get_logger(),
+                         *this->get_clock(), 5000, "inference que is full!");
+    return false;
+  }
+  inference_que_.put({left_sub_img, right_sub_img});
+  RCLCPP_INFO_THROTTLE(this->get_logger(), *this->get_clock(), 5000,
+                       "enqueue raw stereo pair: left stamp %.6f, right stamp %.6f, size [%d, %d]",
+                       stamp_to_seconds(left_msg.header.stamp),
+                       stamp_to_seconds(right_msg.header.stamp),
+                       left_sub_img.image.cols, left_sub_img.image.rows);
+  return true;
+}
+
+bool StereoNetNode::enqueue_stereo_pair(
+    const sensor_msgs::msg::CompressedImage &left_msg,
+    const sensor_msgs::msg::CompressedImage &right_msg) {
+  if (wait_for_camera_info_ && !camera_info_received_ &&
+      !(left_camera_info_received_ && right_camera_info_received_)) {
+    RCLCPP_WARN_THROTTLE(this->get_logger(), *this->get_clock(), 2000,
+                         "waiting for CameraInfo before stereo inference");
+    return false;
+  }
+
+  cv::Mat left_img, right_img;
+  if (!decode_compressed_image_msg(left_msg, left_img) ||
+      !decode_compressed_image_msg(right_msg, right_img)) {
+    return false;
+  }
+  if (left_img.size() != right_img.size()) {
+    RCLCPP_WARN_THROTTLE(this->get_logger(), *this->get_clock(), 2000,
+                         "left/right image size mismatch, resize right from [%d, %d] to [%d, %d]",
+                         right_img.cols, right_img.rows, left_img.cols, left_img.rows);
+    cv::resize(right_img, right_img, left_img.size(), 0, 0, cv::INTER_LINEAR);
+  }
+
+  sub_image left_sub_img, right_sub_img;
+  left_sub_img.image_type = sub_image_type::BGR;
+  right_sub_img.image_type = sub_image_type::BGR;
+  left_sub_img.image = left_img;
+  right_sub_img.image = right_img;
+  left_sub_img.header = left_msg.header;
+  right_sub_img.header = right_msg.header;
+  left_sub_img.origin_height = left_sub_img.image.rows;
+  left_sub_img.origin_width = left_sub_img.image.cols;
+  right_sub_img.origin_height = right_sub_img.image.rows;
+  right_sub_img.origin_width = right_sub_img.image.cols;
+
+  if (inference_que_.size() > 5) {
+    RCLCPP_WARN_THROTTLE(this->get_logger(),
+                         *this->get_clock(), 5000, "inference que is full!");
+    return false;
+  }
+  inference_que_.put({left_sub_img, right_sub_img});
+  RCLCPP_INFO_THROTTLE(this->get_logger(), *this->get_clock(), 5000,
+                       "enqueue compressed stereo pair: left stamp %.6f, right stamp %.6f, size [%d, %d]",
+                       stamp_to_seconds(left_msg.header.stamp),
+                       stamp_to_seconds(right_msg.header.stamp),
+                       left_sub_img.image.cols, left_sub_img.image.rows);
+  return true;
+}
+
+void StereoNetNode::try_enqueue_separate_stereo_pair() {
+  sensor_msgs::msg::Image::ConstSharedPtr left_msg;
+  sensor_msgs::msg::Image::ConstSharedPtr right_msg;
+  {
+    std::lock_guard<std::mutex> lock(stereo_pair_mtx_);
+    if (!new_left_image_ || !new_right_image_ ||
+        !last_left_image_ || !last_right_image_) {
+      RCLCPP_WARN_THROTTLE(this->get_logger(), *this->get_clock(), 5000,
+                           "waiting for raw stereo pair: left=%d right=%d",
+                           new_left_image_, new_right_image_);
+      return;
+    }
+
+    const double left_stamp = stamp_to_seconds(last_left_image_->header.stamp);
+    const double right_stamp = stamp_to_seconds(last_right_image_->header.stamp);
+    const double delay = left_stamp - right_stamp;
+    if (std::abs(delay) > stereo_pair_time_tolerance_sec_) {
+      if (delay > 0.0) {
+        RCLCPP_WARN_THROTTLE(this->get_logger(), *this->get_clock(), 5000,
+                             "right image delay too large: %.6f s, waiting for newer right frame",
+                             delay);
+        new_right_image_ = false;
+      } else {
+        RCLCPP_WARN_THROTTLE(this->get_logger(), *this->get_clock(), 5000,
+                             "left image delay too large: %.6f s, waiting for newer left frame",
+                             delay);
+        new_left_image_ = false;
+      }
+      return;
+    }
+
+    left_msg = last_left_image_;
+    right_msg = last_right_image_;
+    new_left_image_ = false;
+    new_right_image_ = false;
+  }
+
+  enqueue_stereo_pair(*left_msg, *right_msg);
+}
+
+void StereoNetNode::try_enqueue_compressed_stereo_pair() {
+  sensor_msgs::msg::CompressedImage::ConstSharedPtr left_msg;
+  sensor_msgs::msg::CompressedImage::ConstSharedPtr right_msg;
+  {
+    std::lock_guard<std::mutex> lock(stereo_pair_mtx_);
+    if (!new_left_compressed_image_ || !new_right_compressed_image_ ||
+        !last_left_compressed_image_ || !last_right_compressed_image_) {
+      RCLCPP_WARN_THROTTLE(this->get_logger(), *this->get_clock(), 5000,
+                           "waiting for compressed stereo pair: left=%d right=%d",
+                           new_left_compressed_image_, new_right_compressed_image_);
+      return;
+    }
+
+    const double left_stamp =
+        stamp_to_seconds(last_left_compressed_image_->header.stamp);
+    const double right_stamp =
+        stamp_to_seconds(last_right_compressed_image_->header.stamp);
+    const double delay = left_stamp - right_stamp;
+    if (std::abs(delay) > stereo_pair_time_tolerance_sec_) {
+      if (delay > 0.0) {
+        RCLCPP_WARN_THROTTLE(this->get_logger(), *this->get_clock(), 5000,
+                             "right compressed image delay too large: %.6f s, waiting for newer right frame",
+                             delay);
+        new_right_compressed_image_ = false;
+      } else {
+        RCLCPP_WARN_THROTTLE(this->get_logger(), *this->get_clock(), 5000,
+                             "left compressed image delay too large: %.6f s, waiting for newer left frame",
+                             delay);
+        new_left_compressed_image_ = false;
+      }
+      return;
+    }
+
+    left_msg = last_left_compressed_image_;
+    right_msg = last_right_compressed_image_;
+    new_left_compressed_image_ = false;
+    new_right_compressed_image_ = false;
+  }
+
+  enqueue_stereo_pair(*left_msg, *right_msg);
+}
+
+void StereoNetNode::left_image_cb(const sensor_msgs::msg::Image::ConstSharedPtr &img) {
+  {
+    std::lock_guard<std::mutex> lock(stereo_pair_mtx_);
+    last_left_image_ = img;
+    new_left_image_ = true;
+  }
+  try_enqueue_separate_stereo_pair();
+}
+
+void StereoNetNode::right_image_cb(const sensor_msgs::msg::Image::ConstSharedPtr &img) {
+  {
+    std::lock_guard<std::mutex> lock(stereo_pair_mtx_);
+    last_right_image_ = img;
+    new_right_image_ = true;
+  }
+  try_enqueue_separate_stereo_pair();
+}
+
+void StereoNetNode::left_compressed_image_cb(
+    const sensor_msgs::msg::CompressedImage::ConstSharedPtr &img) {
+  {
+    std::lock_guard<std::mutex> lock(stereo_pair_mtx_);
+    last_left_compressed_image_ = img;
+    new_left_compressed_image_ = true;
+  }
+  try_enqueue_compressed_stereo_pair();
+}
+
+void StereoNetNode::right_compressed_image_cb(
+    const sensor_msgs::msg::CompressedImage::ConstSharedPtr &img) {
+  {
+    std::lock_guard<std::mutex> lock(stereo_pair_mtx_);
+    last_right_compressed_image_ = img;
+    new_right_compressed_image_ = true;
+  }
+  try_enqueue_compressed_stereo_pair();
+}
+
 void StereoNetNode::inference_func() {
   // std::cout << "Debug: " << "File: " << __FILE__  << " | Function: " << __FUNCTION__<< " | Line: " << __LINE__ << std::endl;
   int ret = 0;
   cv::Mat rectified_left_image, rectified_right_image;
+  std::vector<float> points;
+  std::vector<float> image_size_points;
+  cv::Mat depth;
+  cv::Mat model_depth;
   while (is_running_ && rclcpp::ok()) {
     inference_data_t inference_data;
-    std::vector<float> points;
     if (inference_que_.get(inference_data)) {
       cv::Mat &left_image = inference_data.left_sub_img.image;
       cv::Mat &right_image = inference_data.right_sub_img.image;
@@ -620,11 +977,17 @@ void StereoNetNode::inference_func() {
       } else {
         const sub_image &left_sub_img = inference_data.left_sub_img;
         const sub_image &right_sub_img = inference_data.right_sub_img;
-        const cv::Mat &left_img = left_sub_img.image;
-        cv::Mat depth;
-        std::vector<float> image_size_points;
-        pub_data_t pub_data{left_sub_img, right_sub_img, points, image_size_points, depth};
+        image_size_points.clear();
+        pub_data_t pub_data{left_sub_img, right_sub_img,
+                            std::move(points), std::move(image_size_points),
+                            std::move(depth), std::move(model_depth)};
         pub_func(pub_data);
+        points = std::move(pub_data.points);
+        points.clear();
+        image_size_points = std::move(pub_data.image_size_points);
+        image_size_points.clear();
+        depth = std::move(pub_data.depth_img);
+        model_depth = std::move(pub_data.model_depth_img);
 //        dump_one_point_disparity(pub_data,
 //            inference_data.right_sub_img.image, 659, 301);
       }
@@ -649,6 +1012,33 @@ void StereoNetNode::dump_one_point_disparity(
   cv::imwrite("one_point_disparity_right.jpeg", right_image2);
 }
 
+void StereoNetNode::get_scaled_intrinsics(int src_width, int src_height,
+                                          const cv::Rect &src_roi,
+                                          bool src_roi_is_crop,
+                                          int dst_width, int dst_height,
+                                          float &scaled_cx, float &scaled_cy,
+                                          float &scaled_fx, float &scaled_fy) const {
+  const int calibration_width = camera_info_width_ > 0 ? camera_info_width_ : src_width;
+  const int calibration_height = camera_info_height_ > 0 ? camera_info_height_ : src_height;
+  if (calibration_width <= 0 || calibration_height <= 0 ||
+      dst_width <= 0 || dst_height <= 0) {
+    return;
+  }
+
+  const float roi_x = static_cast<float>(src_roi.width > 0 ? src_roi.x : 0);
+  const float roi_y = static_cast<float>(src_roi.height > 0 ? src_roi.y : 0);
+  const int roi_width = src_roi_is_crop && src_roi.width > 0 ? src_roi.width : calibration_width;
+  const int roi_height = src_roi_is_crop && src_roi.height > 0 ? src_roi.height : calibration_height;
+  const float scale_x = static_cast<float>(dst_width) /
+                        static_cast<float>(roi_width);
+  const float scale_y = static_cast<float>(dst_height) /
+                        static_cast<float>(roi_height);
+  scaled_cx = (camera_cx - roi_x) * scale_x;
+  scaled_cy = (camera_cy - roi_y) * scale_y;
+  scaled_fx = camera_fx * scale_x;
+  scaled_fy = camera_fy * scale_y;
+}
+
 void StereoNetNode::convert_depth(pub_data_t &pub_raw_data) {
   int img_origin_width, img_origin_height;
   const cv::Mat &image = pub_raw_data.left_sub_img.image;
@@ -658,40 +1048,117 @@ void StereoNetNode::convert_depth(pub_data_t &pub_raw_data) {
   std::vector<float> &points = pub_raw_data.points;
   std::vector<float> &image_size_points = pub_raw_data.image_size_points;
   cv::Mat &depth_img = pub_raw_data.depth_img;
-  cv::Mat model_depth_img;
-  std::vector<float> resized_points;
+  cv::Mat &model_depth_img = pub_raw_data.model_depth_img;
   img_origin_width = pub_raw_data.left_sub_img.origin_width;
   img_origin_height = pub_raw_data.left_sub_img.origin_height;
   //std::cout << "img_origin_width: " << img_origin_width << " img_origin_height: " << img_origin_height << std::endl;
-  model_depth_img = cv::Mat(depth_h_, depth_w_, CV_16UC1);
+  model_depth_img.create(depth_h_, depth_w_, CV_16UC1);
   //std::cout << "depth_w_: " << depth_w_ << " depth_h_: " << depth_h_ << std::endl;
   uint16_t *depth_data = (uint16_t *)model_depth_img.data;
-  float factor = 1000 * (camera_fx * base_line);
+  float depth_cx = camera_cx;
+  float depth_cy = camera_cy;
+  float depth_fx = camera_fx;
+  float depth_fy = camera_fy;
+  get_scaled_intrinsics(img_origin_width, img_origin_height,
+                        pub_raw_data.left_sub_img.model_roi,
+                        pub_raw_data.left_sub_img.model_roi_is_crop,
+                        depth_w_, depth_h_,
+                        depth_cx, depth_cy, depth_fx, depth_fy);
+  float factor = 1000 * (depth_fx * base_line);
   // std::cout << "Debug: " << "File: " << __FILE__  << " | Function: " << __FUNCTION__<< " | Line: " << __LINE__ << std::endl;
   // std::cout << "camera_fx: " << camera_fx << " base_line: " << base_line << std::endl;
-  uint32_t num_pixels = points.size();
+  const uint32_t num_pixels = std::min<uint32_t>(
+      points.size(), static_cast<uint32_t>(depth_w_ * depth_h_));
+  if (num_pixels < static_cast<uint32_t>(depth_w_ * depth_h_)) {
+    model_depth_img.setTo(cv::Scalar(0));
+  }
+  constexpr float kMaxValidDepthMm =
+      static_cast<float>(std::numeric_limits<uint16_t>::max() - 1);
+  const float min_valid_depth_mm =
+      depth_need_filter_ ? std::max(0.0F, min_valid_depth_m_ * 1000.0F) : 0.0F;
+  const float max_valid_depth_mm =
+      depth_need_filter_ && max_valid_depth_m_ > 0.0F
+          ? std::min(max_valid_depth_m_ * 1000.0F, kMaxValidDepthMm)
+          : kMaxValidDepthMm;
   for (uint32_t i = 0; i < num_pixels; ++i) {
-    if (points[i] > 0) {
-      depth_data[i] = factor / points[i];
+    const float corrected_disparity =
+        points[i] * disparity_scale_ + disparity_offset_;
+    if (corrected_disparity > 0.0F) {
+      const float raw_depth_mm = factor / corrected_disparity;
+      const float corrected_depth_mm =
+          raw_depth_mm * depth_scale_ + depth_offset_mm_;
+      if (std::isfinite(corrected_depth_mm) &&
+          corrected_depth_mm >= min_valid_depth_mm &&
+          corrected_depth_mm <= max_valid_depth_mm) {
+        depth_data[i] = static_cast<uint16_t>(
+            std::clamp(corrected_depth_mm, 0.0F, kMaxValidDepthMm));
+      } else {
+        depth_data[i] = 0;
+      }
     } else {
       depth_data[i] = 0;
     }
   }
+  if (depth_need_filter_ && depth_median_filter_size_ >= 3) {
+    int kernel_size = std::clamp(depth_median_filter_size_, 3, 5);
+    if (kernel_size % 2 == 0) {
+      ++kernel_size;
+    }
+    cv::Mat filtered_depth;
+    cv::medianBlur(model_depth_img, filtered_depth, kernel_size);
+    model_depth_img = filtered_depth;
+  }
 
-  pub_raw_data.model_depth_img = model_depth_img;
+  const bool need_full_size_depth =
+      depth_image_pub_->get_subscription_count() > 0 ||
+      visual_image_pub_->get_subscription_count() > 0 ||
+      save_image_all_;
+  const bool need_full_size_points = save_image_all_;
 
   if (img_origin_width != depth_w_ || img_origin_height != depth_h_) {
-    cv::resize(model_depth_img, depth_img,
-               cv::Size(img_origin_width, img_origin_height));
-    image_size_points.resize(img_origin_width * img_origin_height);
-    cv::Mat image_size_points_mat(img_origin_height, img_origin_width,
-                                  CV_32FC1, image_size_points.data());
-    cv::Mat points_mat(depth_h_, depth_w_, CV_32FC1, points.data());
-    cv::resize(points_mat, image_size_points_mat,
-               cv::Size(img_origin_width, img_origin_height));
+    if (need_full_size_depth) {
+      if (pub_raw_data.left_sub_img.model_roi_is_crop) {
+        depth_img = cv::Mat::zeros(img_origin_height, img_origin_width, CV_16UC1);
+        const cv::Rect roi = pub_raw_data.left_sub_img.model_roi &
+                             cv::Rect(0, 0, img_origin_width, img_origin_height);
+        if (roi.size() == model_depth_img.size()) {
+          model_depth_img.copyTo(depth_img(roi));
+        }
+      } else {
+        cv::resize(model_depth_img, depth_img,
+                   cv::Size(img_origin_width, img_origin_height), 0, 0,
+                   cv::INTER_NEAREST);
+      }
+    } else {
+      depth_img = model_depth_img;
+    }
+
+    if (need_full_size_points) {
+      image_size_points.resize(img_origin_width * img_origin_height);
+      cv::Mat image_size_points_mat(img_origin_height, img_origin_width,
+                                    CV_32FC1, image_size_points.data());
+      cv::Mat points_mat(depth_h_, depth_w_, CV_32FC1, points.data());
+      if (pub_raw_data.left_sub_img.model_roi_is_crop) {
+        image_size_points_mat.setTo(0.0F);
+        const cv::Rect roi = pub_raw_data.left_sub_img.model_roi &
+                             cv::Rect(0, 0, img_origin_width, img_origin_height);
+        if (roi.size() == points_mat.size()) {
+          points_mat.copyTo(image_size_points_mat(roi));
+        }
+      } else {
+        cv::resize(points_mat, image_size_points_mat,
+                   cv::Size(img_origin_width, img_origin_height));
+      }
+    } else {
+      image_size_points.clear();
+    }
   } else {
     depth_img = model_depth_img;
-    image_size_points = points;
+    if (need_full_size_points) {
+      image_size_points = points;
+    } else {
+      image_size_points.clear();
+    }
   }
 
 //  float32x4_t zero_vec = vdupq_n_f32(0.01f);
@@ -822,7 +1289,7 @@ void StereoNetNode::parameter_configuration() {
   this->get_parameter("camera_fy", camera_fy);
   RCLCPP_INFO_STREAM(this->get_logger(), "camera_fy: " << camera_fy);
 
-  this->declare_parameter("need_rectify", true);
+  this->declare_parameter("need_rectify", false);
   this->get_parameter("need_rectify", need_rectify_);
   RCLCPP_INFO_STREAM(this->get_logger(), "need_rectify: " << need_rectify_);
 
@@ -837,6 +1304,10 @@ void StereoNetNode::parameter_configuration() {
   this->declare_parameter("save_image_all", false);
   this->get_parameter("save_image_all", save_image_all_);
   RCLCPP_INFO_STREAM(this->get_logger(), "save_image_all: " << save_image_all_);
+
+  this->declare_parameter("save_image_dir", save_image_dir_);
+  this->get_parameter("save_image_dir", save_image_dir_);
+  RCLCPP_INFO_STREAM(this->get_logger(), "save_image_dir: " << save_image_dir_);
 
   this->declare_parameter("save_freq", 1);
   this->get_parameter("save_freq", save_freq_);
@@ -865,9 +1336,96 @@ void StereoNetNode::parameter_configuration() {
   this->get_parameter("stereo_image_topic", stereo_image_topic_);
   RCLCPP_INFO_STREAM(this->get_logger(), "stereo_image_topic: " << stereo_image_topic_);
 
+  use_combined_stereo_topic_ = this->declare_parameter("use_combined_stereo_topic",
+                                                       use_combined_stereo_topic_);
+  RCLCPP_INFO_STREAM(this->get_logger(), "use_combined_stereo_topic: "
+                                            << use_combined_stereo_topic_);
+
+  use_separate_image_topics_ = this->declare_parameter("use_separate_image_topics",
+                                                       use_separate_image_topics_);
+  RCLCPP_INFO_STREAM(this->get_logger(), "use_separate_image_topics: "
+                                            << use_separate_image_topics_);
+
+  use_compressed_image_topics_ = this->declare_parameter("use_compressed_image_topics",
+                                                        use_compressed_image_topics_);
+  RCLCPP_INFO_STREAM(this->get_logger(), "use_compressed_image_topics: "
+                                            << use_compressed_image_topics_);
+
+  wait_for_camera_info_ = this->declare_parameter("wait_for_camera_info",
+                                                  wait_for_camera_info_);
+  RCLCPP_INFO_STREAM(this->get_logger(), "wait_for_camera_info: "
+                                            << wait_for_camera_info_);
+
+  this->declare_parameter("left_image_topic",
+                          "/camera_sensors/rotation/sc132gs/left/image_rect");
+  this->get_parameter("left_image_topic", left_image_topic_);
+  RCLCPP_INFO_STREAM(this->get_logger(), "left_image_topic: " << left_image_topic_);
+
+  this->declare_parameter("right_image_topic",
+                          "/camera_sensors/rotation/sc132gs/right/image_rect");
+  this->get_parameter("right_image_topic", right_image_topic_);
+  RCLCPP_INFO_STREAM(this->get_logger(), "right_image_topic: " << right_image_topic_);
+
+  this->declare_parameter("left_compressed_image_topic",
+                          "/camera_sensors/rotation/sc132gs/left/image_rect/compressed");
+  this->get_parameter("left_compressed_image_topic", left_compressed_image_topic_);
+  RCLCPP_INFO_STREAM(this->get_logger(), "left_compressed_image_topic: "
+                                            << left_compressed_image_topic_);
+
+  this->declare_parameter("right_compressed_image_topic",
+                          "/camera_sensors/rotation/sc132gs/right/image_rect/compressed");
+  this->get_parameter("right_compressed_image_topic", right_compressed_image_topic_);
+  RCLCPP_INFO_STREAM(this->get_logger(), "right_compressed_image_topic: "
+                                            << right_compressed_image_topic_);
+
+  stereo_pair_time_tolerance_sec_ = this->declare_parameter(
+      "stereo_pair_time_tolerance_sec", stereo_pair_time_tolerance_sec_);
+  RCLCPP_INFO_STREAM(this->get_logger(), "stereo_pair_time_tolerance_sec: "
+                                            << stereo_pair_time_tolerance_sec_);
+
+  camera_info_width_ = this->declare_parameter("camera_info_width",
+                                               camera_info_width_);
+  RCLCPP_INFO_STREAM(this->get_logger(), "camera_info_width: "
+                                            << camera_info_width_);
+
+  camera_info_height_ = this->declare_parameter("camera_info_height",
+                                                camera_info_height_);
+  RCLCPP_INFO_STREAM(this->get_logger(), "camera_info_height: "
+                                            << camera_info_height_);
+
+  disparity_scale_ = this->declare_parameter("disparity_scale",
+                                             disparity_scale_);
+  RCLCPP_INFO_STREAM(this->get_logger(), "disparity_scale: "
+                                            << disparity_scale_);
+
+  disparity_offset_ = this->declare_parameter("disparity_offset",
+                                              disparity_offset_);
+  RCLCPP_INFO_STREAM(this->get_logger(), "disparity_offset: "
+                                            << disparity_offset_);
+
+  depth_scale_ = this->declare_parameter("depth_scale", depth_scale_);
+  RCLCPP_INFO_STREAM(this->get_logger(), "depth_scale: " << depth_scale_);
+
+  depth_offset_mm_ = this->declare_parameter("depth_offset_mm",
+                                             depth_offset_mm_);
+  RCLCPP_INFO_STREAM(this->get_logger(), "depth_offset_mm: "
+                                            << depth_offset_mm_);
+
   this->declare_parameter("camera_info_topic", "/camera_right_info");
   this->get_parameter("camera_info_topic", camera_info_topic_);
   RCLCPP_INFO_STREAM(this->get_logger(), "camera_info_topic: " << camera_info_topic_);
+
+  this->declare_parameter("left_camera_info_topic",
+                          "/camera_sensors/rotation/sc132gs/left/camera_info");
+  this->get_parameter("left_camera_info_topic", left_camera_info_topic_);
+  RCLCPP_INFO_STREAM(this->get_logger(), "left_camera_info_topic: "
+                                            << left_camera_info_topic_);
+
+  this->declare_parameter("right_camera_info_topic",
+                          "/camera_sensors/rotation/sc132gs/right/camera_info");
+  this->get_parameter("right_camera_info_topic", right_camera_info_topic_);
+  RCLCPP_INFO_STREAM(this->get_logger(), "right_camera_info_topic: "
+                                            << right_camera_info_topic_);
 
   this->declare_parameter("local_image_path", "./config/");
   this->get_parameter("local_image_path", local_image_path_);
@@ -943,6 +1501,17 @@ void StereoNetNode::parameter_configuration() {
 
   depth_need_filter_ = this->declare_parameter("depth_need_filter", depth_need_filter_);
   RCLCPP_INFO_STREAM(this->get_logger(), "depth_need_filter: " << depth_need_filter_);
+
+  min_valid_depth_m_ = this->declare_parameter("min_valid_depth_m", min_valid_depth_m_);
+  RCLCPP_INFO_STREAM(this->get_logger(), "min_valid_depth_m: " << min_valid_depth_m_);
+
+  max_valid_depth_m_ = this->declare_parameter("max_valid_depth_m", max_valid_depth_m_);
+  RCLCPP_INFO_STREAM(this->get_logger(), "max_valid_depth_m: " << max_valid_depth_m_);
+
+  depth_median_filter_size_ = this->declare_parameter(
+      "depth_median_filter_size", depth_median_filter_size_);
+  RCLCPP_INFO_STREAM(this->get_logger(), "depth_median_filter_size: "
+                                            << depth_median_filter_size_);
 
   pc_max_depth_ = this->declare_parameter("pc_max_depth", pc_max_depth_);
   RCLCPP_INFO_STREAM(this->get_logger(), "pc_max_depth: " << pc_max_depth_);
@@ -1098,14 +1667,64 @@ void StereoNetNode::inference_by_image() {
 }
 
 void StereoNetNode::pub_sub_configuration() {
-  stereo_image_sub_ = this->create_subscription<sensor_msgs::msg::Image>(
-      stereo_image_topic_, 10,
-      std::bind(&StereoNetNode::stereo_image_cb, this, std::placeholders::_1));
+  auto sensor_qos = rclcpp::SensorDataQoS().keep_last(1);
+  auto compressed_qos = rclcpp::QoS(rclcpp::KeepLast(1)).reliable();
+
+  if (use_combined_stereo_topic_) {
+    stereo_image_sub_ = this->create_subscription<sensor_msgs::msg::Image>(
+        stereo_image_topic_, sensor_qos,
+        std::bind(&StereoNetNode::stereo_image_cb, this, std::placeholders::_1));
+    RCLCPP_INFO_STREAM(this->get_logger(), "subscribe combined stereo image: "
+                                              << stereo_image_topic_);
+  }
+
+  if (use_separate_image_topics_) {
+    left_image_sub_ = this->create_subscription<sensor_msgs::msg::Image>(
+        left_image_topic_, sensor_qos,
+        std::bind(&StereoNetNode::left_image_cb, this, std::placeholders::_1));
+    right_image_sub_ = this->create_subscription<sensor_msgs::msg::Image>(
+        right_image_topic_, sensor_qos,
+        std::bind(&StereoNetNode::right_image_cb, this, std::placeholders::_1));
+    RCLCPP_INFO_STREAM(this->get_logger(), "subscribe left/right images: "
+                                              << left_image_topic_ << ", "
+                                              << right_image_topic_);
+  }
+
+  if (use_compressed_image_topics_) {
+    left_compressed_image_sub_ =
+        this->create_subscription<sensor_msgs::msg::CompressedImage>(
+            left_compressed_image_topic_, compressed_qos,
+            std::bind(&StereoNetNode::left_compressed_image_cb, this,
+                      std::placeholders::_1));
+    right_compressed_image_sub_ =
+        this->create_subscription<sensor_msgs::msg::CompressedImage>(
+            right_compressed_image_topic_, compressed_qos,
+            std::bind(&StereoNetNode::right_compressed_image_cb, this,
+                      std::placeholders::_1));
+    RCLCPP_INFO_STREAM(this->get_logger(), "subscribe left/right compressed images: "
+                                              << left_compressed_image_topic_ << ", "
+                                              << right_compressed_image_topic_);
+  }
+
+  if (!use_combined_stereo_topic_ && !use_separate_image_topics_ &&
+      !use_compressed_image_topics_) {
+    RCLCPP_WARN(this->get_logger(),
+                "no stereo image input is enabled; enable one of use_combined_stereo_topic, "
+                "use_separate_image_topics, or use_compressed_image_topics");
+  }
 
   camera_info_sub_ = this->create_subscription<sensor_msgs::msg::CameraInfo>(
     camera_info_topic_, 10,
     std::bind(&StereoNetNode::camera_info_cb, this, std::placeholders::_1)
   );
+
+  left_camera_info_sub_ = this->create_subscription<sensor_msgs::msg::CameraInfo>(
+      left_camera_info_topic_, 10,
+      std::bind(&StereoNetNode::left_camera_info_cb, this, std::placeholders::_1));
+
+  right_camera_info_sub_ = this->create_subscription<sensor_msgs::msg::CameraInfo>(
+      right_camera_info_topic_, 10,
+      std::bind(&StereoNetNode::right_camera_info_cb, this, std::placeholders::_1));
 
   pointcloud2_pub_ = this->create_publisher<sensor_msgs::msg::PointCloud2>(
       "~/stereonet_pointcloud2", 10);
@@ -1274,9 +1893,62 @@ void StereoNetNode::camera_info_cb(const sensor_msgs::msg::CameraInfo::ConstShar
   camera_fy = camera_info_msg->p[5];
   camera_cx = camera_info_msg->p[2];
   camera_cy = camera_info_msg->p[6];
-  base_line = camera_info_msg->p[3] / camera_fx;
+  if (camera_info_msg->width > 0 && camera_info_msg->height > 0) {
+    camera_info_width_ = static_cast<int>(camera_info_msg->width);
+    camera_info_height_ = static_cast<int>(camera_info_msg->height);
+  }
+  if (camera_fx != 0.0F && camera_info_msg->p[3] != 0.0) {
+    base_line = std::abs(static_cast<float>(camera_info_msg->p[3] / camera_fx));
+  }
+  camera_info_received_ = true;
 
-  RCLCPP_WARN_ONCE(this->get_logger(), "\033[31m=> sub rectified fx: %f, fy: %f, cx: %f, cy: %f, base_line: :%f\033[0m", camera_fx, camera_fy, camera_cx, camera_cy, base_line);
+  RCLCPP_WARN_ONCE(this->get_logger(), "\033[31m=> sub rectified fx: %f, fy: %f, cx: %f, cy: %f, base_line: :%f, calib_size: [%d, %d]\033[0m", camera_fx, camera_fy, camera_cx, camera_cy, base_line, camera_info_width_, camera_info_height_);
+}
+
+void StereoNetNode::left_camera_info_cb(
+    const sensor_msgs::msg::CameraInfo::ConstSharedPtr &camera_info_msg) {
+  left_camera_projection_ = camera_info_msg->p;
+  left_camera_info_width_ = static_cast<int>(camera_info_msg->width);
+  left_camera_info_height_ = static_cast<int>(camera_info_msg->height);
+  left_camera_info_received_ = true;
+  update_stereo_camera_info();
+}
+
+void StereoNetNode::right_camera_info_cb(
+    const sensor_msgs::msg::CameraInfo::ConstSharedPtr &camera_info_msg) {
+  right_camera_projection_ = camera_info_msg->p;
+  right_camera_info_width_ = static_cast<int>(camera_info_msg->width);
+  right_camera_info_height_ = static_cast<int>(camera_info_msg->height);
+  right_camera_info_received_ = true;
+  update_stereo_camera_info();
+}
+
+void StereoNetNode::update_stereo_camera_info() {
+  if (!left_camera_info_received_ || !right_camera_info_received_) {
+    return;
+  }
+
+  if (left_camera_projection_[0] == 0.0 || left_camera_projection_[5] == 0.0) {
+    RCLCPP_WARN(this->get_logger(), "invalid left CameraInfo projection matrix");
+    return;
+  }
+
+  camera_fx = static_cast<float>(left_camera_projection_[0]);
+  camera_fy = static_cast<float>(left_camera_projection_[5]);
+  camera_cx = static_cast<float>(left_camera_projection_[2]);
+  camera_cy = static_cast<float>(left_camera_projection_[6]);
+  if (left_camera_info_width_ > 0 && left_camera_info_height_ > 0) {
+    camera_info_width_ = left_camera_info_width_;
+    camera_info_height_ = left_camera_info_height_;
+  }
+  base_line = std::abs(static_cast<float>(
+      (right_camera_projection_[3] - left_camera_projection_[3]) /
+      left_camera_projection_[0]));
+
+  RCLCPP_WARN_ONCE(this->get_logger(),
+                   "\033[31m=> sub stereo info fx: %f, fy: %f, cx: %f, cy: %f, base_line: %f, calib_size: [%d, %d]\033[0m",
+                   camera_fx, camera_fy, camera_cx, camera_cy, base_line,
+                   camera_info_width_, camera_info_height_);
 }
 
 }
